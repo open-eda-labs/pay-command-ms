@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package risk.v1;
+
+// Uma pergunta, uma resposta. O cliente chama com prazo de 50 ms.
+service RiskService {
+  rpc Score(ScoreRequest) returns (ScoreResponse);
+}
+
+message ScoreRequest {
+  string payment_id = 1;
+  string account_id = 2;
+  // Centavos, sempre maior que zero.
+  int64 amount_cents = 3;
+}
+
+message ScoreResponse {
+  // De 1 a 1000; mais alto é mais risco. 0 é inválido: o cliente trata como falha.
+  int32 score = 1;
+  repeated string reasons = 2;
+  // true quando a nota não saiu do modelo completo. Nota degradada nunca é zero por falha.
+  bool degraded = 3;
+}

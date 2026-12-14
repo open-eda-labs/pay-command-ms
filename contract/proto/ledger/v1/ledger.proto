@@ -1,0 +1,56 @@
+syntax = "proto3";
+
+package ledger.v1;
+
+// Único serviço que move saldo. Um stream por conexão; a janela é de 32 comandos em voo.
+// O cliente só manda o próximo comando quando há vaga, e a vaga volta com o ExecuteResponse,
+// inclusive quando o resultado é erro.
+service LedgerService {
+  rpc Execute(stream ExecuteRequest) returns (stream ExecuteResponse);
+}
+
+message ExecuteRequest {
+  // Chave de idempotência: "<payment_id>:reserve|settle|release". Guardada para sempre, sem janela.
+  // Responde OUTCOME_CONFLICT, sem efeito: mesmo command_id com outro corpo; command_id,
+  // payment_id ou command vazios; command_id que não é "<payment_id>:" mais o nome do comando.
+  string command_id = 1;
+  string payment_id = 2;
+  // W3C Trace Context.
+  string traceparent = 3;
+  oneof command {
+    Reserve reserve = 4;
+    Settle settle = 5;
+    Release release = 6;
+  }
+}
+
+// Reserva o valor no saldo disponível da conta. Valor em centavos, sempre maior que zero.
+message Reserve {
+  string account_id = 1;
+  int64 amount_cents = 2;
+}
+
+// Efetiva a reserva do payment_id: vira lançamento.
+message Settle {}
+
+// Libera a reserva do payment_id (compensação).
+message Release {}
+
+// Sai só depois do commit.
+message ExecuteResponse {
+  string command_id = 1;
+  Outcome outcome = 2;
+  // true quando o command_id já tinha sido aplicado: o outcome é o guardado, sem efeito novo.
+  bool duplicate = 3;
+}
+
+enum Outcome {
+  OUTCOME_UNSPECIFIED = 0;
+  OUTCOME_APPLIED = 1;
+  OUTCOME_INSUFFICIENT_FUNDS = 2;
+  OUTCOME_ACCOUNT_CLOSED = 3;
+  // Mesmo command_id com outro corpo, valor fora do intervalo ou estado que não aceita o comando.
+  OUTCOME_CONFLICT = 4;
+  // Nada foi gravado. O cliente repete com o mesmo command_id. Nunca é recusa.
+  OUTCOME_RETRY = 5;
+}

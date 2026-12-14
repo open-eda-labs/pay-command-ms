@@ -1,1 +1,53 @@
 # pay-command-ms
+
+Lado de comando do workload de pagamentos instantâneos do open-eda-labs, com dados sintéticos. Recebe o pedido de pagamento, orquestra a saga (risco, reserva no ledger, ordem ao SPI, efetivação ou liberação) e publica `payment.updated` e `return.received` pelo outbox.
+
+Especificação: [pagamentos.md](https://github.com/open-eda-labs/pay-platform/blob/main/docs/pagamentos.md). Plano: [plano-nuvem.md](https://github.com/open-eda-labs/pay-platform/blob/main/docs/plano-nuvem.md), onda 1, tarefa 2. Contrato copiado em `contract/`, do commit em `contract/COMMIT`.
+
+## HTTP
+
+`POST /v1/payments` com o cabeçalho `Idempotency-Key` e o corpo `{"account_id": "acc-1", "amount_cents": 1500}`.
+
+| Resposta | Quando |
+|---|---|
+| `202` com `Location: /v1/payments/{id}` | Pagamento aceito. A consulta é do `pay-query-ms`. |
+| `202`, o mesmo `Location` | Mesma chave e mesmo corpo (espaço e ordem dos campos não contam). A chave é guardada para sempre. |
+| `409` | Mesma chave, outro corpo. Nada muda. |
+| `400` | Campo desconhecido, valor zero, negativo, fracionário ou acima do int64, conta ou chave fora do pattern de id do contrato, mais de um objeto no corpo. Nada é gravado. |
+
+## Saga
+
+Cada passo é gravado na linha (`step`) antes de executar; o reinício refaz a fila pelas linhas não finais. Uma réplica só.
+
+| Passo | Chamada | Resultado |
+|---|---|---|
+| `risk` | `RiskService.Score`, prazo de 50 ms | Nota válida é de 1 a 1000. Nota a partir de 900: `REJECTED`. Sem nota válida (prazo, erro, 0 ou acima de 1000): até R$ 1.000,00 segue com `risk_degraded`; acima, `REJECTED`. |
+| `reserve` | `LedgerService.Execute`, `<id>:reserve` | `APPLIED`: `RESERVED`. Saldo insuficiente ou conta encerrada: `REJECTED`. `RETRY`, erro ou sem resposta: repete com o mesmo `command_id`. `CONFLICT`: para e alerta. |
+| `send` | `POST /api/v1/in/{ispb}/msgs` do SPI | `201`: `SENT`. Outro código, prazo ou rede: `UNKNOWN`, nunca recusa. |
+| `await` | leitura do SPI | Sem resposta em 10 s: `UNKNOWN` e reenvio da mesma ordem, com o mesmo `EndToEndId`. Com 23 h desde o primeiro envio: para de reenviar, mantém a reserva e alerta. Uma resposta que chega depois ainda vale. |
+| `settle` | `<id>:settle` | Depois do `ACSC`. Repete até `APPLIED`: `SETTLED`. |
+| `release` | `<id>:release` | Depois do `RJCT`. Repete até `APPLIED`: `REJECTED`. |
+
+- **Ledger:** um stream bidirecional com janela fixa de 32 comandos em voo. A vaga volta em toda resposta, inclusive erro, e quando o stream cai. Comando sem resposta em 5 s derruba o stream, que reabre na próxima chamada.
+- **SPI:** leitura com long-poll e cursor (`PI-Pull-Next`), cursor e mensagens gravados na mesma transação. Resposta repetida não muda nada; resposta diferente da primeira gera alerta no log (`alert=true`).
+- **Devolução (`pacs.004`):** guardada uma vez por `return_id`. Publicada em `return.received` quando o pagamento está `SETTLED`; antes disso, espera a efetivação.
+- **Outbox:** publica no stream `PAY` o que está sem marca, nunca por `id > último`. `ce-id` é o id da linha; `Nats-Msg-Id` evita duplicata depois de queda entre publicar e marcar.
+- **`EndToEndId`:** `E` + ISPB sintético `LAB00001` + data e hora UTC + 11 caracteres aleatórios, no pattern do contrato.
+
+## Rodar
+
+| Variável | Uso |
+|---|---|
+| `DATABASE_URL` | URI do libpq, com o papel `pay_command` (esquema `command`) |
+| `NATS_URL` | `nats://host:porta`, com o stream `PAY` do contrato já criado |
+| `RISK_ADDR`, `LEDGER_ADDR` | `host:porta` do `pay-risk-ms` e do `pay-ledger-ms` |
+| `SPI_URL` | URL base do `pay-spi-sim` |
+
+Escuta em `:8080`. Ao subir, aplica as migrações (goose, embutidas no binário); com o banco fora do ar, não abre a porta e tenta de novo a cada segundo.
+
+```bash
+go test -race ./...   # sem DATABASE_URL e NATS_URL, sobe postgres:18.7 e nats:2.11.17-alpine com Testcontainers
+go generate ./...     # sqlc e buf generate (código do proto em internal/gen)
+```
+
+Nos testes, risco e ledger são servidores gRPC falsos no processo e o SPI é um falso HTTP com o mesmo protocolo do `pay-spi-sim`.
