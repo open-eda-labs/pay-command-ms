@@ -39,7 +39,7 @@ RETURNING id;
 INSERT INTO outbox (subject, payload, traceparent) VALUES ($1, $2, $3);
 
 -- name: Unpublished :many
-SELECT * FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT 100;
+SELECT * FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT 500;
 
 -- name: MarkPublished :exec
 UPDATE outbox SET published_at = now() WHERE id = $1;

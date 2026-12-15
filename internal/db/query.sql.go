@@ -324,7 +324,7 @@ func (q *Queries) TakeHeldReturns(ctx context.Context, paymentID string) ([]Retu
 }
 
 const unpublished = `-- name: Unpublished :many
-SELECT id, subject, payload, traceparent, created_at, published_at FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT 100
+SELECT id, subject, payload, traceparent, created_at, published_at FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT 500
 `
 
 func (q *Queries) Unpublished(ctx context.Context) ([]Outbox, error) {

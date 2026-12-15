@@ -1,0 +1,179 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/open-eda-labs/pay-command-ms/internal/db"
+)
+
+// spiClient fala o HTTP do SPI (ICOM v1.12): envio em /in e leitura com long-poll e cursor em /out.
+type spiClient struct {
+	base string
+	http *http.Client
+}
+
+type pulled struct {
+	ResourceID int64 `json:"resource_id"`
+	Message    pacs  `json:"message"`
+}
+
+// pacs é a mensagem do SPI simulado: JSON no lugar do XML assinado do Bacen.
+type pacs struct {
+	Type        string `json:"type"`
+	EndToEndID  string `json:"end_to_end_id"`
+	Status      string `json:"status,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	ReturnID    string `json:"return_id,omitempty"`
+	AmountCents int64  `json:"amount_cents,omitempty"`
+}
+
+// send manda a ordem (pacs.008). Erro é resultado desconhecido: 5xx, prazo ou rede.
+func (c *spiClient) send(ctx context.Context, e2e string, amount int64) error {
+	body, err := json.Marshal(map[string]any{"end_to_end_id": e2e, "amount_cents": amount})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, spiSendTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/api/v1/in/"+ispb+"/msgs", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		return fmt.Errorf("SPI respondeu %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// pull lê um lote no caminho do cursor e devolve as mensagens e o próximo cursor (PI-Pull-Next).
+func (c *spiClient) pull(ctx context.Context, path string) ([]pulled, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, spiPullTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	next := resp.Header.Get("PI-Pull-Next")
+	var msgs []pulled
+	switch {
+	case next == "": // a ICOM só manda PI-Pull-Next no 200 e no 204; sem ele, é erro
+		return nil, "", fmt.Errorf("SPI respondeu %d sem PI-Pull-Next", resp.StatusCode)
+	case resp.StatusCode == http.StatusOK:
+		err = json.NewDecoder(resp.Body).Decode(&msgs)
+	}
+	return msgs, next, err
+}
+
+// readSPI lê as respostas do SPI até o serviço parar. Mensagens e cursor vão na mesma transação.
+func (a *app) readSPI(ctx context.Context) error {
+	cursor, err := a.q.Cursor(ctx, ispb)
+	if errors.Is(err, pgx.ErrNoRows) {
+		cursor, err = "/api/v1/out/"+ispb+"/stream/start", nil
+	}
+	if err != nil {
+		return err
+	}
+	for ctx.Err() == nil {
+		msgs, next, err := a.spi.pull(ctx, cursor)
+		if err == nil {
+			err = a.apply(ctx, msgs, next)
+		}
+		if err != nil {
+			slog.Warn("leitura do SPI falhou", "err", err)
+			sleepCtx(ctx, spiRetryAfter)
+			continue
+		}
+		cursor = next
+	}
+	return nil
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
+}
+
+// apply grava as mensagens lidas e o cursor numa transação e acorda as sagas afetadas.
+func (a *app) apply(ctx context.Context, msgs []pulled, next string) error {
+	ctx, span := tracer.Start(ctx, "spi.read")
+	defer span.End()
+	var woken []string
+	err := pgx.BeginFunc(ctx, a.pool, func(tx pgx.Tx) error {
+		q := db.New(tx)
+		woken = nil
+		for _, m := range msgs {
+			id, err := applyMessage(ctx, q, m.Message)
+			if err != nil {
+				return err
+			}
+			if id != "" {
+				woken = append(woken, id)
+			}
+		}
+		return q.SaveCursor(ctx, db.SaveCursorParams{Ispb: ispb, Next: next})
+	})
+	for _, id := range woken {
+		if err == nil {
+			a.start(ctx, id)
+		}
+	}
+	return err
+}
+
+// applyMessage grava uma mensagem do SPI e devolve o pagamento a acordar, se houver.
+func applyMessage(ctx context.Context, q *db.Queries, m pacs) (string, error) {
+	p, err := q.PaymentByEndToEndID(ctx, m.EndToEndID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		slog.Warn("mensagem do SPI para EndToEndId desconhecido", "end_to_end_id", m.EndToEndID, "type", m.Type)
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if m.Type == "pacs.004" {
+		return "", receiveReturn(ctx, q, p, m)
+	}
+	id, err := q.RecordAnswer(ctx, db.RecordAnswerParams{SpiStatus: m.Status, EndToEndID: m.EndToEndID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Resposta repetida é normal (a leitura entrega de novo). Outra resposta é conflito.
+		if p.SpiStatus == nil || *p.SpiStatus != m.Status {
+			slog.Error("alerta: resposta do SPI em conflito ou fora de hora", "alert", true, "payment_id", p.ID, "status", m.Status)
+		}
+		return "", nil
+	}
+	return id, err
+}
+
+// receiveReturn guarda a devolução (uma vez por return_id) e a publica se o pagamento já foi
+// efetivado; senão, ela sai na efetivação.
+func receiveReturn(ctx context.Context, q *db.Queries, p db.Payment, m pacs) error {
+	if err := q.InsertReturn(ctx, db.InsertReturnParams{ReturnID: m.ReturnID, PaymentID: p.ID, AmountCents: m.AmountCents}); err != nil {
+		return err
+	}
+	if p.Status != "SETTLED" {
+		return nil
+	}
+	return publishHeldReturns(ctx, q, p)
+}

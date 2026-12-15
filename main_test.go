@@ -1,0 +1,450 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/testcontainers/testcontainers-go"
+	tcnats "github.com/testcontainers/testcontainers-go/modules/nats"
+	"github.com/testcontainers/testcontainers-go/modules/postgres"
+	"google.golang.org/grpc"
+
+	ledgerv1 "github.com/open-eda-labs/pay-command-ms/internal/gen/ledger/v1"
+	riskv1 "github.com/open-eda-labs/pay-command-ms/internal/gen/risk/v1"
+)
+
+var (
+	databaseURL = os.Getenv("DATABASE_URL")
+	natsURL     = os.Getenv("NATS_URL")
+)
+
+// Sem DATABASE_URL ou NATS_URL, sobe os contêineres do compose do pay-platform. O banco ganha o
+// papel e o esquema do serviço como no db/roles.sql; o NATS, o stream do contrato.
+func TestMain(m *testing.M) {
+	ctx := context.Background()
+	var cleanup []func()
+	if databaseURL == "" {
+		c, err := postgres.Run(ctx, "postgres:18.7",
+			testcontainers.WithEnv(map[string]string{"POSTGRES_HOST_AUTH_METHOD": "trust"}),
+			postgres.BasicWaitStrategies())
+		must(err)
+		cleanup = append(cleanup, func() { _ = c.Terminate(ctx) })
+		admin, err := c.ConnectionString(ctx)
+		must(err)
+		pool, err := pgxpool.New(ctx, admin)
+		must(err)
+		_, err = pool.Exec(ctx, `CREATE ROLE pay_command LOGIN;
+			CREATE SCHEMA command AUTHORIZATION pay_command;
+			ALTER ROLE pay_command SET search_path = command`)
+		must(err)
+		pool.Close()
+		databaseURL = strings.Replace(admin, "postgres:postgres@", "pay_command@", 1)
+	}
+	if natsURL == "" {
+		c, err := tcnats.Run(ctx, "nats:2.11.17-alpine")
+		must(err)
+		cleanup = append(cleanup, func() { _ = c.Terminate(ctx) })
+		natsURL, err = c.ConnectionString(ctx)
+		must(err)
+	}
+	must(createStream(ctx))
+	code := m.Run()
+	for _, f := range cleanup {
+		f()
+	}
+	os.Exit(code)
+}
+
+func must(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func createStream(ctx context.Context) error {
+	raw, err := os.ReadFile("contract/events/stream.json")
+	if err != nil {
+		return err
+	}
+	var cfg jetstream.StreamConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return err
+	}
+	nc, err := nats.Connect(natsURL)
+	if err != nil {
+		return err
+	}
+	defer nc.Close()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return err
+	}
+	_, err = js.CreateOrUpdateStream(ctx, cfg)
+	return err
+}
+
+// fakeLedger responde cada comando com outcome (APPLIED por padrão) e conta o que está em voo.
+type fakeLedger struct {
+	ledgerv1.UnimplementedLedgerServiceServer
+	mu          sync.Mutex
+	outcome     func(*ledgerv1.ExecuteRequest) ledgerv1.Outcome
+	delay       time.Duration
+	seen        []string
+	inflight    int
+	maxInflight int
+}
+
+func (f *fakeLedger) Execute(stream grpc.BidiStreamingServer[ledgerv1.ExecuteRequest, ledgerv1.ExecuteResponse]) error {
+	var wg sync.WaitGroup
+	var send sync.Mutex
+	defer wg.Wait()
+	for {
+		req, err := stream.Recv()
+		if err != nil {
+			return nil
+		}
+		f.mu.Lock()
+		f.inflight++
+		f.maxInflight = max(f.maxInflight, f.inflight)
+		f.seen = append(f.seen, req.GetCommandId())
+		out := ledgerv1.Outcome_OUTCOME_APPLIED
+		if f.outcome != nil {
+			out = f.outcome(req)
+		}
+		delay := f.delay
+		f.mu.Unlock()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			time.Sleep(delay)
+			f.mu.Lock()
+			f.inflight--
+			f.mu.Unlock()
+			send.Lock()
+			defer send.Unlock()
+			_ = stream.Send(&ledgerv1.ExecuteResponse{CommandId: req.GetCommandId(), Outcome: out})
+		}()
+	}
+}
+
+func (f *fakeLedger) count(commandID string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, s := range f.seen {
+		if s == commandID {
+			n++
+		}
+	}
+	return n
+}
+
+func (f *fakeLedger) set(outcome func(*ledgerv1.ExecuteRequest) ledgerv1.Outcome) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.outcome = outcome
+}
+
+type scoreFunc func(*riskv1.ScoreRequest) (*riskv1.ScoreResponse, error)
+
+// fakeRisk dá nota 100, ou o que score mandar.
+type fakeRisk struct {
+	riskv1.UnimplementedRiskServiceServer
+	score atomic.Pointer[scoreFunc]
+}
+
+func (f *fakeRisk) Score(_ context.Context, req *riskv1.ScoreRequest) (*riskv1.ScoreResponse, error) {
+	if score := f.score.Load(); score != nil {
+		return (*score)(req)
+	}
+	return &riskv1.ScoreResponse{Score: 100}, nil
+}
+
+// fakeSPI fala o mesmo HTTP do pay-spi-sim, em memória. onSend escolhe o código do envio e,
+// por padrão, o ACSC sai na primeira vez.
+type fakeSPI struct {
+	mu     sync.Mutex
+	sends  map[string]int
+	msgs   []pacs
+	pulls  []string
+	onSend func(e2e string, n int) int
+}
+
+func (f *fakeSPI) pulled(cursor string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Contains(f.pulls, cursor)
+}
+
+func (f *fakeSPI) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/in/{ispb}/msgs", func(w http.ResponseWriter, r *http.Request) {
+		var o struct {
+			EndToEndID  string `json:"end_to_end_id"`
+			AmountCents int64  `json:"amount_cents"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&o)
+		f.mu.Lock()
+		f.sends[o.EndToEndID]++
+		n, onSend := f.sends[o.EndToEndID], f.onSend
+		f.mu.Unlock()
+		if onSend != nil {
+			code := onSend(o.EndToEndID, n)
+			if code == 0 {
+				panic(http.ErrAbortHandler) // derruba a conexão: erro de rede para quem envia
+			}
+			w.WriteHeader(code)
+			return
+		}
+		if n == 1 {
+			f.emit(pacs{Type: "pacs.002", EndToEndID: o.EndToEndID, Status: "ACSC"})
+		}
+		w.WriteHeader(http.StatusCreated)
+	})
+	mux.HandleFunc("GET /api/v1/out/{ispb}/stream/{cursor}", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.pulls = append(f.pulls, r.PathValue("cursor"))
+		f.mu.Unlock()
+		from, _ := strconv.Atoi(strings.TrimPrefix(r.PathValue("cursor"), "c"))
+		for range 20 {
+			f.mu.Lock()
+			batch := f.msgs[min(from, len(f.msgs)):min(from+10, len(f.msgs))]
+			f.mu.Unlock()
+			if len(batch) > 0 {
+				out := make([]map[string]any, len(batch))
+				for i, m := range batch {
+					out[i] = map[string]any{"resource_id": from + i, "message": m}
+				}
+				w.Header().Set("PI-Pull-Next", fmt.Sprintf("/api/v1/out/%s/stream/c%d", r.PathValue("ispb"), from+len(batch)))
+				_ = json.NewEncoder(w).Encode(out)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		w.Header().Set("PI-Pull-Next", fmt.Sprintf("/api/v1/out/%s/stream/c%d", r.PathValue("ispb"), from))
+		w.WriteHeader(http.StatusNoContent)
+	})
+	return mux
+}
+
+func (f *fakeSPI) emit(m pacs) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.msgs = append(f.msgs, m)
+}
+
+func (f *fakeSPI) sent(e2e string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sends[e2e]
+}
+
+func (f *fakeSPI) setOnSend(on func(e2e string, n int) int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onSend = on
+}
+
+type harness struct {
+	t      *testing.T
+	pool   *pgxpool.Pool
+	cfg    config
+	ledger *fakeLedger
+	risk   *fakeRisk
+	spi    *fakeSPI
+	stop   func()
+}
+
+func serveGRPC(t *testing.T, register func(*grpc.Server)) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := grpc.NewServer()
+	register(s)
+	go func() { _ = s.Serve(lis) }()
+	t.Cleanup(s.Stop)
+	return lis.Addr().String()
+}
+
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lis.Close() }()
+	return lis.Addr().String()
+}
+
+// newHarness limpa o banco, sobe os falsos e o serviço com prazos curtos.
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	pool, err := pgxpool.New(t.Context(), databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if err := migrate(t.Context(), pool); err != nil {
+		t.Fatal(err)
+	}
+	// Sem RESTART IDENTITY: o ce-id não se repete entre testes no mesmo stream.
+	if _, err := pool.Exec(t.Context(), "TRUNCATE returns, outbox, spi_cursor, payments"); err != nil {
+		t.Fatal(err)
+	}
+	h := &harness{t: t, pool: pool, ledger: &fakeLedger{}, risk: &fakeRisk{}, spi: &fakeSPI{sends: map[string]int{}}}
+	spi := httptest.NewServer(h.spi.routes())
+	t.Cleanup(spi.Close)
+	h.cfg = config{
+		addr:        freeAddr(t),
+		databaseURL: databaseURL,
+		natsURL:     natsURL,
+		riskAddr:    serveGRPC(t, func(s *grpc.Server) { riskv1.RegisterRiskServiceServer(s, h.risk) }),
+		ledgerAddr:  serveGRPC(t, func(s *grpc.Server) { ledgerv1.RegisterLedgerServiceServer(s, h.ledger) }),
+		spiURL:      spi.URL,
+		resendAfter: 300 * time.Millisecond,
+		giveUpAfter: time.Hour,
+	}
+	return h
+}
+
+func (h *harness) start() {
+	h.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, h.cfg) }()
+	var once sync.Once
+	h.stop = func() {
+		once.Do(func() {
+			cancel()
+			if err := <-done; err != nil {
+				h.t.Errorf("run: %v", err)
+			}
+		})
+	}
+	h.t.Cleanup(h.stop)
+	h.eventually("serviço no ar", func() bool {
+		conn, err := net.Dial("tcp", h.cfg.addr)
+		if err == nil {
+			_ = conn.Close()
+		}
+		return err == nil
+	})
+}
+
+func (h *harness) eventually(what string, cond func() bool) {
+	h.t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			h.t.Fatalf("não aconteceu: %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (h *harness) post(key, body string) (int, string) {
+	h.t.Helper()
+	req, err := http.NewRequest(http.MethodPost, "http://"+h.cfg.addr+"/v1/payments", strings.NewReader(body))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if key != "" {
+		req.Header.Set("Idempotency-Key", key)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode, resp.Header.Get("Location")
+}
+
+// pay cria um pagamento e devolve o id.
+func (h *harness) pay(key string, amount int64) string {
+	h.t.Helper()
+	code, loc := h.post(key, fmt.Sprintf(`{"account_id":"acc-1","amount_cents":%d}`, amount))
+	if code != http.StatusAccepted {
+		h.t.Fatalf("POST: %d", code)
+	}
+	return strings.TrimPrefix(loc, "/v1/payments/")
+}
+
+type row struct {
+	status, step, e2e string
+	version           int64
+	degraded          bool
+}
+
+func (h *harness) row(id string) row {
+	h.t.Helper()
+	var r row
+	if err := h.pool.QueryRow(context.Background(), "SELECT status, step, end_to_end_id, version, risk_degraded FROM payments WHERE id = $1", id).
+		Scan(&r.status, &r.step, &r.e2e, &r.version, &r.degraded); err != nil {
+		h.t.Fatal(err)
+	}
+	return r
+}
+
+func (h *harness) waitStatus(id, status string) row {
+	h.t.Helper()
+	h.eventually(id+" em "+status, func() bool { return h.row(id).status == status })
+	return h.row(id)
+}
+
+func (h *harness) count(query string, args ...any) int {
+	h.t.Helper()
+	var n int
+	if err := h.pool.QueryRow(context.Background(), query, args...).Scan(&n); err != nil {
+		h.t.Fatal(err)
+	}
+	return n
+}
+
+func (h *harness) payments() int { return h.count("SELECT count(*) FROM payments") }
+
+// syncBuffer junta o log do serviço, escrito por várias goroutines.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// captureLogs troca o log padrão por um buffer até o fim do teste.
+func captureLogs(t *testing.T) *syncBuffer {
+	b := &syncBuffer{}
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(b, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return b
+}
