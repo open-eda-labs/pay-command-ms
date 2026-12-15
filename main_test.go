@@ -448,3 +448,15 @@ func captureLogs(t *testing.T) *syncBuffer {
 	t.Cleanup(func() { slog.SetDefault(old) })
 	return b
 }
+
+// commitsDuring conta as transações confirmadas no banco durante d (estatística do PostgreSQL).
+func (h *harness) commitsDuring(d time.Duration) int {
+	h.t.Helper()
+	const q = "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()"
+	before := h.count(q)
+	time.Sleep(d)
+	if _, err := h.pool.Exec(context.Background(), "SELECT pg_stat_clear_snapshot()"); err != nil {
+		h.t.Fatal(err)
+	}
+	return h.count(q) - before
+}

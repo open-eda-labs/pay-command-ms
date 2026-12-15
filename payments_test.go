@@ -88,13 +88,19 @@ func TestUnknownFieldIs400(t *testing.T) {
 
 func TestHappyPathSettlesWithEndToEndIdOfContract(t *testing.T) {
 	h := newHarness(t)
+	// Reenvio longe: o ACSC acorda a saga, sem esperar o prazo do reenvio.
+	h.cfg.resendAfter = time.Minute
 	h.start()
 	began := time.Now()
 	id := h.pay("k-1", 1500)
 	r := h.waitStatus(id, "SETTLED")
 	// Nenhum passo espera à toa: o caminho feliz leva bem menos que o intervalo de repetição.
-	if took := time.Since(began); took > 3*ledgerRetryAfter {
+	if took := time.Since(began); took > 2*ledgerRetryAfter {
 		t.Fatalf("caminho feliz levou %v", took)
+	}
+	// Saga terminada sai de cena: nada fica consultando o banco em volta.
+	if n := h.commitsDuring(2 * time.Second); n > 200 {
+		t.Fatalf("%d transações em 2 s depois da saga terminar", n)
 	}
 	if !endToEndID.MatchString(r.e2e) || r.e2e[1:9] != ispb || r.version != 4 || r.step != "done" {
 		t.Fatalf("linha: %+v", r)
@@ -249,8 +255,14 @@ func TestLateAcscAfterResendSettlesOnce(t *testing.T) {
 		t.Fatal("comandos fora do esperado")
 	}
 	// O ACSC repetido não alerta; o RJCT depois da resposta final alerta uma vez.
-	if n := strings.Count(logs.String(), "alerta: resposta do SPI"); n != 1 {
-		t.Fatalf("alertas: %d\n%s", n, logs)
+	var alerts []string
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, "alerta: resposta do SPI") {
+			alerts = append(alerts, line)
+		}
+	}
+	if len(alerts) != 1 || !strings.Contains(alerts[0], "alert=true") || !strings.Contains(alerts[0], "status=RJCT") {
+		t.Fatalf("alertas: %q", alerts)
 	}
 	// A leitura segue o PI-Pull-Next de cada resposta.
 	h.eventually("leitura com o último cursor", func() bool { return h.spi.pulled("c4") })
