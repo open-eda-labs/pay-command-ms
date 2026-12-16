@@ -69,6 +69,7 @@ func (l *ledger) execute(ctx context.Context, req *ledgerv1.ExecuteRequest) (led
 			return c.out, nil
 		}
 	case <-timer.C:
+		// shortcut: um comando lento derruba os 31 em voo, que repetem com o mesmo command_id; separar por comando quando a carga da onda 2 mostrar o custo.
 		// Sem resposta no prazo: o stream recomeça e devolve todas as vagas dele. No desligamento,
 		// o stream cai com o contexto base e a resposta fecha.
 		s.fail()

@@ -10,8 +10,9 @@ SELECT * FROM payments WHERE idempotency_key = $1;
 -- name: Payment :one
 SELECT * FROM payments WHERE id = $1;
 
+-- Trava a linha: uma devolução não se perde entre a leitura e a efetivação que a saga confirma.
 -- name: PaymentByEndToEndID :one
-SELECT * FROM payments WHERE end_to_end_id = $1;
+SELECT * FROM payments WHERE end_to_end_id = $1 FOR UPDATE;
 
 -- name: OpenPayments :many
 SELECT id FROM payments WHERE step NOT IN ('done', 'stalled');
@@ -24,14 +25,16 @@ UPDATE payments SET
     version = version + (status <> sqlc.arg(status))::int,
     due_at = sqlc.arg(due_at),
     risk_degraded = risk_degraded OR sqlc.arg(degraded),
-    first_sent_at = coalesce(first_sent_at, CASE WHEN sqlc.arg(sent)::boolean THEN now() END)
+    first_sent_at = coalesce(first_sent_at, CASE WHEN sqlc.arg(sent)::boolean THEN now() END),
+    updated_at = now() -- todo Advance muda o step
 WHERE id = sqlc.arg(id) AND step = sqlc.arg(from_step)
 RETURNING *;
 
 -- name: RecordAnswer :one
 UPDATE payments SET
     spi_status = sqlc.arg(spi_status)::text,
-    step = CASE sqlc.arg(spi_status)::text WHEN 'ACSC' THEN 'settle' ELSE 'release' END
+    step = CASE sqlc.arg(spi_status)::text WHEN 'ACSC' THEN 'settle' WHEN 'RJCT' THEN 'release' END,
+    updated_at = now()
 WHERE end_to_end_id = sqlc.arg(end_to_end_id) AND spi_status IS NULL AND step IN ('send', 'await', 'stalled')
 RETURNING id;
 
@@ -57,3 +60,6 @@ SELECT next FROM spi_cursor WHERE ispb = $1;
 -- name: SaveCursor :exec
 INSERT INTO spi_cursor (ispb, next) VALUES ($1, $2)
 ON CONFLICT (ispb) DO UPDATE SET next = excluded.next;
+
+-- name: Quarantine :exec
+INSERT INTO spi_quarantine (message, reason) VALUES ($1, $2);

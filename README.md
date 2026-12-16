@@ -17,20 +17,20 @@ Especificação: [pagamentos.md](https://github.com/open-eda-labs/pay-platform/b
 
 ## Saga
 
-Cada passo é gravado na linha (`step`) antes de executar; o reinício refaz a fila pelas linhas não finais. Uma réplica só.
+Cada passo é gravado na linha (`step`) antes de executar; o reinício refaz a fila pelas linhas não finais. Uma réplica só. `updated_at` guarda a hora da última mudança de `status` ou `step`; num pagamento `SETTLED`, é a hora da liquidação (o recon lê daqui).
 
 | Passo | Chamada | Resultado |
 |---|---|---|
 | `risk` | `RiskService.Score`, prazo de 50 ms | Nota válida é de 1 a 1000. Nota a partir de 900: `REJECTED`. Sem nota válida (prazo, erro, 0 ou acima de 1000): até R$ 1.000,00 segue com `risk_degraded`; acima, `REJECTED`. |
 | `reserve` | `LedgerService.Execute`, `<id>:reserve` | `APPLIED`: `RESERVED`. Saldo insuficiente ou conta encerrada: `REJECTED`. `RETRY`, erro ou sem resposta: repete com o mesmo `command_id`. `CONFLICT`: para e alerta. |
-| `send` | `POST /api/v1/in/{ispb}/msgs` do SPI | `201`: `SENT`. Outro código, prazo ou rede: `UNKNOWN`, nunca recusa. |
-| `await` | leitura do SPI | Sem resposta em 10 s: `UNKNOWN` e reenvio da mesma ordem, com o mesmo `EndToEndId`. Com 23 h desde o primeiro envio: para de reenviar, mantém a reserva e alerta. Uma resposta que chega depois ainda vale. |
+| `send` | `POST /api/v1/in/{ispb}/msgs` do SPI | `201`: `SENT`. `400` ou `409`: o SPI não gravou; libera a reserva (`REJECTED`) com o motivo no log. Outro código (`503`, 5xx), prazo ou rede: `UNKNOWN`, nunca recusa. |
+| `await` | leitura do SPI | Sem resposta em 10 s: `UNKNOWN` e reenvio da mesma ordem, com o mesmo `EndToEndId`. Com 23 h desde o primeiro envio, ou com a data do `EndToEndId` mais de 12 h no passado (o SPI recusaria): para de reenviar, mantém a reserva e alerta. Na prática a parada vira 12 h. Uma resposta que chega depois ainda vale. |
 | `settle` | `<id>:settle` | Depois do `ACSC`. Repete até `APPLIED`: `SETTLED`. |
 | `release` | `<id>:release` | Depois do `RJCT`. Repete até `APPLIED`: `REJECTED`. |
 
 - **Ledger:** um stream bidirecional com janela fixa de 32 comandos em voo. A vaga volta em toda resposta, inclusive erro, e quando o stream cai. Comando sem resposta em 5 s derruba o stream, que reabre na próxima chamada.
-- **SPI:** leitura com long-poll e cursor (`PI-Pull-Next`), cursor e mensagens gravados na mesma transação. Resposta repetida não muda nada; resposta diferente da primeira gera alerta no log (`alert=true`).
-- **Devolução (`pacs.004`):** guardada uma vez por `return_id`. Publicada em `return.received` quando o pagamento está `SETTLED`; antes disso, espera a efetivação.
+- **SPI:** leitura com long-poll e cursor (`PI-Pull-Next`), cursor e mensagens gravados na mesma transação. Resposta repetida não muda nada; resposta diferente da primeira gera alerta no log (`alert=true`). Mensagem inválida (`pacs.002` fora de `ACSC`/`RJCT`, `pacs.004` sem `return_id` ou com valor não positivo, tipo desconhecido) vai para `spi_quarantine` na transação do cursor, com alerta, e não para a leitura.
+- **Devolução (`pacs.004`):** guardada uma vez por `return_id`. Publicada em `return.received` quando o pagamento está `SETTLED`; antes disso, espera a efetivação. A leitura trava a linha do pagamento (`FOR UPDATE`): a devolução não se perde no meio da efetivação. Devolução de pagamento `REJECTED` ou parado gera alerta.
 - **Outbox:** publica no stream `PAY` o que está sem marca, nunca por `id > último`. `ce-id` é o id da linha; `Nats-Msg-Id` evita duplicata depois de queda entre publicar e marcar.
 - **`EndToEndId`:** `E` + ISPB sintético `LAB00001` + data e hora UTC + 11 caracteres aleatórios, no pattern do contrato.
 

@@ -32,6 +32,7 @@ type Payment struct {
 	FirstSentAt    *time.Time
 	DueAt          time.Time
 	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 type Return struct {
@@ -44,4 +45,11 @@ type Return struct {
 type SpiCursor struct {
 	Ispb string
 	Next string
+}
+
+type SpiQuarantine struct {
+	ID         int64
+	Message    []byte
+	Reason     string
+	ReceivedAt time.Time
 }

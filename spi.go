@@ -36,28 +36,25 @@ type pacs struct {
 	AmountCents int64  `json:"amount_cents,omitempty"`
 }
 
-// send manda a ordem (pacs.008). Erro é resultado desconhecido: 5xx, prazo ou rede.
-func (c *spiClient) send(ctx context.Context, e2e string, amount int64) error {
+// send manda a ordem (pacs.008) e devolve o código HTTP. Erro (código 0) é prazo ou rede.
+func (c *spiClient) send(ctx context.Context, e2e string, amount int64) (int, error) {
 	body, err := json.Marshal(map[string]any{"end_to_end_id": e2e, "amount_cents": amount})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, spiSendTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/api/v1/in/"+ispb+"/msgs", bytes.NewReader(body))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated {
-		return fmt.Errorf("SPI respondeu %d", resp.StatusCode)
-	}
-	return nil
+	return resp.StatusCode, nil
 }
 
 // pull lê um lote no caminho do cursor e devolve as mensagens e o próximo cursor (PI-Pull-Next).
@@ -142,8 +139,30 @@ func (a *app) apply(ctx context.Context, msgs []pulled, next string) error {
 	return err
 }
 
-// applyMessage grava uma mensagem do SPI e devolve o pagamento a acordar, se houver.
+// invalid diz por que a mensagem não pode ser aplicada; vazio quando ela é válida.
+func invalid(m pacs) string {
+	switch {
+	case m.Type == "pacs.002" && m.Status != "ACSC" && m.Status != "RJCT":
+		return "pacs.002 com status fora de ACSC e RJCT"
+	case m.Type == "pacs.004" && (m.ReturnID == "" || m.AmountCents <= 0):
+		return "pacs.004 sem return_id ou com valor não positivo"
+	case m.Type != "pacs.002" && m.Type != "pacs.004":
+		return "tipo desconhecido"
+	}
+	return ""
+}
+
+// applyMessage grava uma mensagem do SPI e devolve o pagamento a acordar, se houver. A inválida vai
+// para a quarentena, na transação do cursor: não para a leitura nem se perde.
 func applyMessage(ctx context.Context, q *db.Queries, m pacs) (string, error) {
+	if why := invalid(m); why != "" {
+		slog.Error("alerta: mensagem do SPI em quarentena", "alert", true, "end_to_end_id", m.EndToEndID, "motivo", why)
+		body, err := json.Marshal(m)
+		if err != nil {
+			return "", err
+		}
+		return "", q.Quarantine(ctx, db.QuarantineParams{Message: body, Reason: why})
+	}
 	p, err := q.PaymentByEndToEndID(ctx, m.EndToEndID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		slog.Warn("mensagem do SPI para EndToEndId desconhecido", "end_to_end_id", m.EndToEndID, "type", m.Type)
@@ -172,8 +191,12 @@ func receiveReturn(ctx context.Context, q *db.Queries, p db.Payment, m pacs) err
 	if err := q.InsertReturn(ctx, db.InsertReturnParams{ReturnID: m.ReturnID, PaymentID: p.ID, AmountCents: m.AmountCents}); err != nil {
 		return err
 	}
-	if p.Status != "SETTLED" {
-		return nil
+	switch {
+	case p.Status == "SETTLED":
+		return publishHeldReturns(ctx, q, p)
+	case p.Status == "REJECTED" || p.Step == "stalled":
+		// Dinheiro devolvido de ordem que não foi efetivada: alguém precisa olhar.
+		slog.Error("alerta: devolução de pagamento não efetivado", "alert", true, "payment_id", p.ID, "return_id", m.ReturnID, "status", p.Status)
 	}
-	return publishHeldReturns(ctx, q, p)
+	return nil
 }

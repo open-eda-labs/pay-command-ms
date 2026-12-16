@@ -40,21 +40,21 @@ import (
 // Prazos e limites explícitos (ADR-0017, item 6). O padrão do net/http e do gRPC é sem prazo.
 const (
 	readHeaderTimeout = 5 * time.Second
-	readTimeout       = 10 * time.Second
-	writeTimeout      = 10 * time.Second
-	idleTimeout       = 60 * time.Second // sem ele, herda o ReadTimeout
-	shutdownTimeout   = 10 * time.Second
+	readTimeout       = 10 * time.Second       // corpo do POST é pequeno; cliente lento não segura conexão
+	writeTimeout      = 10 * time.Second       // nenhuma resposta da API espera saga: só banco local
+	idleTimeout       = 60 * time.Second       // sem ele, herda o ReadTimeout
+	shutdownTimeout   = 10 * time.Second       // cabe no terminationGracePeriodSeconds padrão do Kubernetes, 30 s
 	maxConns          = 16                     // saga, leitura do SPI, outbox e HTTP; uma réplica só
 	riskTimeout       = 50 * time.Millisecond  // contrato do RiskService
 	ledgerTimeout     = 5 * time.Second        // por comando; estourou, o stream recomeça e o comando se repete
 	ledgerRetryAfter  = 500 * time.Millisecond // OUTCOME_RETRY ou sem resposta: repete com o mesmo command_id
-	spiSendTimeout    = 5 * time.Second
-	spiPullTimeout    = 30 * time.Second // cobre o long-poll do SPI, 5 s, com folga
-	spiRetryAfter     = time.Second      // leitura do SPI falhou: tenta de novo
-	publishTimeout    = 5 * time.Second  // espera da confirmação (PubAck) do JetStream
-	publishEvery      = 100 * time.Millisecond
-	resendAfter       = 10 * time.Second // SPI sem resposta: reenvia a mesma ordem
-	giveUpAfter       = 23 * time.Hour   // perto de 24 h: para de reenviar, mantém a reserva e alerta
+	spiSendTimeout    = 5 * time.Second        // estourou, vira UNKNOWN e o reenvio de 10 s cobre; nunca recusa
+	spiPullTimeout    = 30 * time.Second       // cobre o long-poll do SPI, 5 s, com folga
+	spiRetryAfter     = time.Second            // leitura do SPI falhou: tenta de novo
+	publishTimeout    = 5 * time.Second        // espera da confirmação (PubAck) do JetStream
+	publishEvery      = 100 * time.Millisecond // atraso máximo do evento sem lote cheio; varre o outbox 10 vezes/s
+	resendAfter       = 10 * time.Second       // SPI sem resposta: reenvia a mesma ordem
+	giveUpAfter       = 23 * time.Hour         // perto de 24 h: para de reenviar, mantém a reserva e alerta
 )
 
 type config struct {
@@ -110,7 +110,7 @@ func connect(ctx context.Context, url string) (*pgxpool.Pool, error) {
 	}
 	for err = migrate(ctx, pool); err != nil && ctx.Err() == nil; err = migrate(ctx, pool) {
 		slog.Warn("migração falhou; nova tentativa em 1 s", "err", err)
-		time.Sleep(time.Second)
+		sleepCtx(ctx, time.Second)
 	}
 	if err != nil {
 		pool.Close()

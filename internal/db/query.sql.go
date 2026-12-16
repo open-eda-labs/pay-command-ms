@@ -17,9 +17,10 @@ UPDATE payments SET
     version = version + (status <> $2)::int,
     due_at = $3,
     risk_degraded = risk_degraded OR $4,
-    first_sent_at = coalesce(first_sent_at, CASE WHEN $5::boolean THEN now() END)
+    first_sent_at = coalesce(first_sent_at, CASE WHEN $5::boolean THEN now() END),
+    updated_at = now() -- todo Advance muda o step
 WHERE id = $6 AND step = $7
-RETURNING id, idempotency_key, request_hash, account_id, amount_cents, end_to_end_id, status, step, version, risk_degraded, spi_status, first_sent_at, due_at, created_at
+RETURNING id, idempotency_key, request_hash, account_id, amount_cents, end_to_end_id, status, step, version, risk_degraded, spi_status, first_sent_at, due_at, created_at, updated_at
 `
 
 type AdvanceParams struct {
@@ -59,6 +60,7 @@ func (q *Queries) Advance(ctx context.Context, arg AdvanceParams) (Payment, erro
 		&i.FirstSentAt,
 		&i.DueAt,
 		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -93,7 +95,7 @@ const insertPayment = `-- name: InsertPayment :one
 INSERT INTO payments (idempotency_key, request_hash, account_id, amount_cents, end_to_end_id, status, step)
 VALUES ($1, $2, $3, $4, $5, 'RECEIVED', 'risk')
 ON CONFLICT (idempotency_key) DO NOTHING
-RETURNING id, idempotency_key, request_hash, account_id, amount_cents, end_to_end_id, status, step, version, risk_degraded, spi_status, first_sent_at, due_at, created_at
+RETURNING id, idempotency_key, request_hash, account_id, amount_cents, end_to_end_id, status, step, version, risk_degraded, spi_status, first_sent_at, due_at, created_at, updated_at
 `
 
 type InsertPaymentParams struct {
@@ -128,6 +130,7 @@ func (q *Queries) InsertPayment(ctx context.Context, arg InsertPaymentParams) (P
 		&i.FirstSentAt,
 		&i.DueAt,
 		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -182,7 +185,7 @@ func (q *Queries) OpenPayments(ctx context.Context) ([]string, error) {
 }
 
 const payment = `-- name: Payment :one
-SELECT id, idempotency_key, request_hash, account_id, amount_cents, end_to_end_id, status, step, version, risk_degraded, spi_status, first_sent_at, due_at, created_at FROM payments WHERE id = $1
+SELECT id, idempotency_key, request_hash, account_id, amount_cents, end_to_end_id, status, step, version, risk_degraded, spi_status, first_sent_at, due_at, created_at, updated_at FROM payments WHERE id = $1
 `
 
 func (q *Queries) Payment(ctx context.Context, id string) (Payment, error) {
@@ -203,14 +206,16 @@ func (q *Queries) Payment(ctx context.Context, id string) (Payment, error) {
 		&i.FirstSentAt,
 		&i.DueAt,
 		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const paymentByEndToEndID = `-- name: PaymentByEndToEndID :one
-SELECT id, idempotency_key, request_hash, account_id, amount_cents, end_to_end_id, status, step, version, risk_degraded, spi_status, first_sent_at, due_at, created_at FROM payments WHERE end_to_end_id = $1
+SELECT id, idempotency_key, request_hash, account_id, amount_cents, end_to_end_id, status, step, version, risk_degraded, spi_status, first_sent_at, due_at, created_at, updated_at FROM payments WHERE end_to_end_id = $1 FOR UPDATE
 `
 
+// Trava a linha: uma devolução não se perde entre a leitura e a efetivação que a saga confirma.
 func (q *Queries) PaymentByEndToEndID(ctx context.Context, endToEndID string) (Payment, error) {
 	row := q.db.QueryRow(ctx, paymentByEndToEndID, endToEndID)
 	var i Payment
@@ -229,12 +234,13 @@ func (q *Queries) PaymentByEndToEndID(ctx context.Context, endToEndID string) (P
 		&i.FirstSentAt,
 		&i.DueAt,
 		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const paymentByKey = `-- name: PaymentByKey :one
-SELECT id, idempotency_key, request_hash, account_id, amount_cents, end_to_end_id, status, step, version, risk_degraded, spi_status, first_sent_at, due_at, created_at FROM payments WHERE idempotency_key = $1
+SELECT id, idempotency_key, request_hash, account_id, amount_cents, end_to_end_id, status, step, version, risk_degraded, spi_status, first_sent_at, due_at, created_at, updated_at FROM payments WHERE idempotency_key = $1
 `
 
 func (q *Queries) PaymentByKey(ctx context.Context, idempotencyKey string) (Payment, error) {
@@ -255,14 +261,30 @@ func (q *Queries) PaymentByKey(ctx context.Context, idempotencyKey string) (Paym
 		&i.FirstSentAt,
 		&i.DueAt,
 		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const quarantine = `-- name: Quarantine :exec
+INSERT INTO spi_quarantine (message, reason) VALUES ($1, $2)
+`
+
+type QuarantineParams struct {
+	Message []byte
+	Reason  string
+}
+
+func (q *Queries) Quarantine(ctx context.Context, arg QuarantineParams) error {
+	_, err := q.db.Exec(ctx, quarantine, arg.Message, arg.Reason)
+	return err
 }
 
 const recordAnswer = `-- name: RecordAnswer :one
 UPDATE payments SET
     spi_status = $1::text,
-    step = CASE $1::text WHEN 'ACSC' THEN 'settle' ELSE 'release' END
+    step = CASE $1::text WHEN 'ACSC' THEN 'settle' WHEN 'RJCT' THEN 'release' END,
+    updated_at = now()
 WHERE end_to_end_id = $2 AND spi_status IS NULL AND step IN ('send', 'await', 'stalled')
 RETURNING id
 `

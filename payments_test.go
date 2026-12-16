@@ -88,16 +88,24 @@ func TestUnknownFieldIs400(t *testing.T) {
 
 func TestHappyPathSettlesWithEndToEndIdOfContract(t *testing.T) {
 	h := newHarness(t)
-	// Reenvio longe: o ACSC acorda a saga, sem esperar o prazo do reenvio.
+	// O ACSC acorda a saga: sem o sinal, a efetivação esperaria o reenvio de 1 min e o teste estouraria.
 	h.cfg.resendAfter = time.Minute
+	h.spi.setOnSend(func(string, int) int { return http.StatusCreated })
 	h.start()
+	// Primeiro pagamento fora da medida: abre as conexões gRPC e HTTP.
+	warm := h.pay("k-0", 100)
+	h.waitStatus(warm, "SENT")
+	h.spi.emit(pacs{Type: "pacs.002", EndToEndID: h.row(warm).e2e, Status: "ACSC"})
+	h.waitStatus(warm, "SETTLED")
 	began := time.Now()
 	id := h.pay("k-1", 1500)
-	r := h.waitStatus(id, "SETTLED")
-	// Nenhum passo espera à toa: o caminho feliz leva bem menos que o intervalo de repetição.
+	h.waitStatus(id, "SENT")
+	// Risco, reserva e envio sem espera entre eles: com uma espera de repetição (500 ms) por passo, passaria de 1,5 s.
 	if took := time.Since(began); took > 2*ledgerRetryAfter {
-		t.Fatalf("caminho feliz levou %v", took)
+		t.Fatalf("risco, reserva e envio levaram %v", took)
 	}
+	h.spi.emit(pacs{Type: "pacs.002", EndToEndID: h.row(id).e2e, Status: "ACSC"})
+	r := h.waitStatus(id, "SETTLED")
 	// Saga terminada sai de cena: nada fica consultando o banco em volta.
 	if n := h.commitsDuring(2 * time.Second); n > 200 {
 		t.Fatalf("%d transações em 2 s depois da saga terminar", n)
@@ -109,8 +117,8 @@ func TestHappyPathSettlesWithEndToEndIdOfContract(t *testing.T) {
 		t.Fatalf("reservas: %d", n)
 	}
 	// RECEIVED, RESERVED, SENT e SETTLED, cada um com a sua versão.
-	if n := h.count("SELECT count(*) FROM outbox WHERE subject = 'payment.updated' AND payload->>'payment_id' = $1", id); n != 4 {
-		t.Fatalf("eventos: %d", n)
+	if got := h.statuses(id); fmt.Sprint(got) != "[RECEIVED RESERVED SENT SETTLED]" {
+		t.Fatalf("eventos: %v", got)
 	}
 }
 
@@ -176,8 +184,10 @@ func TestRiskDecision(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
-			h.risk.score.Store(&c.score)
 			h.start()
+			// Primeiro pagamento com a nota padrão: a conexão gRPC abre fora do prazo de 50 ms.
+			h.waitStatus(h.pay("k-0", 100), "SETTLED")
+			h.risk.score.Store(&c.score)
 			id := h.pay("k-1", c.amount)
 			r := h.waitStatus(id, c.status)
 			if r.degraded != c.degraded {
@@ -296,8 +306,11 @@ func TestReturnWaitsForSettlement(t *testing.T) {
 	}
 	h.spi.emit(pacs{Type: "pacs.004", EndToEndID: r.e2e, ReturnID: "D2", AmountCents: 100})
 	h.eventually("duas devoluções publicadas", func() bool {
-		return h.count("SELECT count(*) FROM outbox WHERE subject = 'return.received' AND payload->>'account_id' = 'acc-1' AND payload->>'payment_id' = $1", id) == 2
+		return h.count("SELECT count(*) FROM outbox WHERE subject = 'return.received' AND payload->>'account_id' = 'acc-1' AND payload->>'payment_id' = $1 AND published_at IS NOT NULL", id) == 2
 	})
+	msg := lastMessage(t, "return.received")
+	validate(t, "return.received", msg.Data)
+	validateHeaders(t, msg)
 }
 
 func TestRestartResumesNonFinalPayments(t *testing.T) {
@@ -332,7 +345,9 @@ func TestRestartResumesNonFinalPayments(t *testing.T) {
 }
 
 func TestWindowReleasedOnEveryError(t *testing.T) {
-	fake := &fakeLedger{delay: 2 * time.Millisecond}
+	const total = 10 * ledgerWindow
+	// O falso só responde com a janela cheia (ou no fim): o máximo em voo é exatamente 32.
+	fake := &fakeLedger{holdUntil: ledgerWindow, expect: total}
 	errorsCycle := []ledgerv1.Outcome{
 		ledgerv1.Outcome_OUTCOME_INSUFFICIENT_FUNDS, ledgerv1.Outcome_OUTCOME_ACCOUNT_CLOSED,
 		ledgerv1.Outcome_OUTCOME_CONFLICT, ledgerv1.Outcome_OUTCOME_RETRY, ledgerv1.Outcome_OUTCOME_UNSPECIFIED,
@@ -348,8 +363,7 @@ func TestWindowReleasedOnEveryError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
-	l := newLedger(t.Context(), ledgerv1.NewLedgerServiceClient(conn), time.Second)
-	const total = 10 * ledgerWindow
+	l := newLedger(t.Context(), ledgerv1.NewLedgerServiceClient(conn), 10*time.Second) // prazo longe: aqui todo comando tem resposta
 	var wg sync.WaitGroup
 	results := make(chan error, total)
 	for i := range total {
@@ -368,7 +382,7 @@ func TestWindowReleasedOnEveryError(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if fake.maxInflight > ledgerWindow || fake.maxInflight < ledgerWindow/2 || len(l.slots) != 0 {
+	if fake.maxInflight != ledgerWindow || len(l.slots) != 0 {
 		t.Fatalf("em voo: máximo %d, vagas presas %d", fake.maxInflight, len(l.slots))
 	}
 }
@@ -381,7 +395,8 @@ func TestWindowReleasedWhenStreamFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
-	l := newLedger(t.Context(), ledgerv1.NewLedgerServiceClient(conn), 100*time.Millisecond)
+	// Prazo de 1 s: só precisa estourar com o falso calado e sobrar para a ida e volta local depois.
+	l := newLedger(t.Context(), ledgerv1.NewLedgerServiceClient(conn), time.Second)
 	var wg sync.WaitGroup
 	for i := range 2 * ledgerWindow {
 		wg.Go(func() {
@@ -467,12 +482,18 @@ func lastMessage(t *testing.T, subject string) *nats.Msg {
 
 func TestPaymentUpdatedMatchesContract(t *testing.T) {
 	h := newHarness(t)
+	h.spi.setOnSend(func(string, int) int { return http.StatusCreated })
 	h.start()
 	id := h.pay("k-1", 1500)
+	h.waitStatus(id, "SENT")
+	h.spi.emit(pacs{Type: "pacs.002", EndToEndID: h.row(id).e2e, Status: "ACSC"})
 	h.waitStatus(id, "SETTLED")
 	h.eventually("tudo publicado", func() bool { return h.count("SELECT count(*) FROM outbox WHERE published_at IS NULL") == 0 })
+	msg := lastMessage(t, "payment.updated")
+	validate(t, "payment.updated", msg.Data)
+	validateHeaders(t, msg)
 	var body map[string]any
-	if err := json.Unmarshal(lastMessage(t, "payment.updated").Data, &body); err != nil {
+	if err := json.Unmarshal(msg.Data, &body); err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]any{"payment_id": id, "account_id": "acc-1", "version": 4.0, "status": "SETTLED", "amount_cents": 1500.0, "end_to_end_id": h.row(id).e2e}
@@ -534,19 +555,26 @@ func TestOutboxWaitsWhileNatsRejects(t *testing.T) {
 	})
 }
 
-func TestStartWaitsForDatabase(t *testing.T) {
+func TestUpdatedAtFollowsEveryChange(t *testing.T) {
 	h := newHarness(t)
-	h.cfg.databaseURL = "postgres://pay_command@" + freeAddr(t) + "/postgres?connect_timeout=1"
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- run(ctx, h.cfg) }()
-	select {
-	case err := <-done:
-		t.Fatalf("desistiu do banco: %v", err)
-	case <-time.After(1500 * time.Millisecond):
+	h.start()
+	id := h.pay("k-1", 1500)
+	h.waitStatus(id, "SETTLED")
+	// O evento sai na transação da mudança: now() é o mesmo nos dois.
+	if n := h.count(`SELECT count(*) FROM payments p WHERE id = $1 AND updated_at = (SELECT max(created_at) FROM outbox
+		WHERE subject = 'payment.updated' AND payload->>'payment_id' = $1::text) AND updated_at > created_at`, id); n != 1 {
+		t.Fatal("updated_at não é a hora da efetivação")
 	}
-	cancel()
-	if err := <-done; err != nil {
+	// A resposta do SPI muda o step sem evento: updated_at também anda.
+	e2e := newEndToEndID(time.Now())
+	other := h.insertPayment("k-2", e2e, "SENT", "await")
+	before := h.count("SELECT extract(epoch FROM updated_at)::int FROM payments WHERE id = $1", other)
+	h.ledger.set(func(*ledgerv1.ExecuteRequest) ledgerv1.Outcome { return ledgerv1.Outcome_OUTCOME_RETRY })
+	if _, err := h.pool.Exec(context.Background(), "UPDATE payments SET updated_at = updated_at - interval '1 hour' WHERE id = $1", other); err != nil {
 		t.Fatal(err)
 	}
+	h.spi.emit(pacs{Type: "pacs.002", EndToEndID: e2e, Status: "ACSC"})
+	h.eventually("step settle com updated_at novo", func() bool {
+		return h.count("SELECT count(*) FROM payments WHERE id = $1 AND step = 'settle' AND extract(epoch FROM updated_at)::int >= $2", other, before) == 1
+	})
 }

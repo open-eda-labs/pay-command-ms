@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -22,6 +23,9 @@ const riskLowAmountCents = 100_000
 
 // Nota válida a partir desta é recusada (1 a 1000; mais alto é mais risco).
 const riskRefuseScore = 900
+
+// Janela do SPI para a data do EndToEndId: ±12 h da hora do envio.
+const endToEndWindow = 12 * time.Hour
 
 // again: o próximo passo sai já.
 const again time.Duration = 0
@@ -178,22 +182,33 @@ func (a *app) finish(ctx context.Context, p db.Payment, name, status string, req
 	return again, a.stall(ctx, p, "ledger recusou "+name+": "+out.String())
 }
 
-// send manda a ordem ao SPI. Sem 201, o resultado é desconhecido: UNKNOWN e reenvio da mesma ordem.
+// send manda a ordem ao SPI. 400 e 409: o SPI não gravou, libera a reserva. Outro código ou erro:
+// resultado desconhecido, UNKNOWN e reenvio da mesma ordem.
 func (a *app) send(ctx context.Context, p db.Payment) error {
+	code, err := a.spi.send(ctx, p.EndToEndID, p.AmountCents)
+	if code == http.StatusBadRequest || code == http.StatusConflict {
+		slog.Warn("SPI recusou a ordem sem gravar; reserva liberada", "payment_id", p.ID, "code", code)
+		return a.advance(ctx, p, next{step: "release", status: p.Status})
+	}
 	status := "UNKNOWN" // o evento payment.updated com UNKNOWN é o sinal do envio sem confirmação
-	if err := a.spi.send(ctx, p.EndToEndID, p.AmountCents); err == nil && p.Status == "RESERVED" {
+	if err == nil && code == http.StatusCreated && p.Status == "RESERVED" {
 		status = "SENT"
 	}
 	return a.advance(ctx, p, next{step: "await", status: status, due: time.Now().Add(a.cfg.resendAfter), sent: true})
 }
 
-// await espera a resposta do SPI. Passou o prazo: reenvia; perto de 24 h, para e alerta.
+// await espera a resposta do SPI. Passou o prazo: reenvia; perto de 24 h, ou com o EndToEndId fora
+// da janela de ±12 h do SPI, para e alerta.
 func (a *app) await(ctx context.Context, p db.Payment) (time.Duration, error) {
 	if time.Now().Before(p.DueAt) {
 		return time.Until(p.DueAt), nil
 	}
 	if p.FirstSentAt != nil && p.FirstSentAt.Add(a.cfg.giveUpAfter).Before(time.Now()) {
 		return again, a.stall(ctx, p, "SPI sem resposta perto de 24 h; reserva mantida")
+	}
+	// Na prática a parada vira 12 h: o SPI recusa o EndToEndId com data além de 12 h.
+	if born, err := time.Parse("200601021504", p.EndToEndID[9:21]); err == nil && born.Add(endToEndWindow).Before(time.Now()) {
+		return again, a.stall(ctx, p, "EndToEndId fora da janela de 12 h do SPI; reserva mantida")
 	}
 	return again, a.advance(ctx, p, next{step: "send", status: "UNKNOWN"})
 }

@@ -22,10 +22,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/testcontainers/testcontainers-go"
 	tcnats "github.com/testcontainers/testcontainers-go/modules/nats"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	"google.golang.org/grpc"
+	"gopkg.in/yaml.v3"
 
 	ledgerv1 "github.com/open-eda-labs/pay-command-ms/internal/gen/ledger/v1"
 	riskv1 "github.com/open-eda-labs/pay-command-ms/internal/gen/risk/v1"
@@ -42,7 +44,7 @@ func TestMain(m *testing.M) {
 	ctx := context.Background()
 	var cleanup []func()
 	if databaseURL == "" {
-		c, err := postgres.Run(ctx, "postgres:18.7",
+		c, err := postgres.Run(ctx, "postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328", // a mesma do compose.yaml do pay-platform
 			testcontainers.WithEnv(map[string]string{"POSTGRES_HOST_AUTH_METHOD": "trust"}),
 			postgres.BasicWaitStrategies())
 		must(err)
@@ -59,7 +61,7 @@ func TestMain(m *testing.M) {
 		databaseURL = strings.Replace(admin, "postgres:postgres@", "pay_command@", 1)
 	}
 	if natsURL == "" {
-		c, err := tcnats.Run(ctx, "nats:2.11.17-alpine")
+		c, err := tcnats.Run(ctx, "nats:2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00")
 		must(err)
 		cleanup = append(cleanup, func() { _ = c.Terminate(ctx) })
 		natsURL, err = c.ConnectionString(ctx)
@@ -110,6 +112,14 @@ type fakeLedger struct {
 	seen        []string
 	inflight    int
 	maxInflight int
+	// holdUntil > 0: as respostas esperam o máximo em voo chegar a holdUntil, ou expect comandos.
+	holdUntil, expect int
+}
+
+func (f *fakeLedger) held() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.holdUntil > 0 && f.maxInflight < f.holdUntil && len(f.seen) < f.expect
 }
 
 func (f *fakeLedger) Execute(stream grpc.BidiStreamingServer[ledgerv1.ExecuteRequest, ledgerv1.ExecuteResponse]) error {
@@ -135,6 +145,9 @@ func (f *fakeLedger) Execute(stream grpc.BidiStreamingServer[ledgerv1.ExecuteReq
 		go func() {
 			defer wg.Done()
 			time.Sleep(delay)
+			for f.held() {
+				time.Sleep(time.Millisecond)
+			}
 			f.mu.Lock()
 			f.inflight--
 			f.mu.Unlock()
@@ -214,10 +227,12 @@ func (f *fakeSPI) routes() http.Handler {
 			w.WriteHeader(code)
 			return
 		}
+		// Ordem real: o 201 sai antes de o ACSC ficar disponível na leitura.
+		w.WriteHeader(http.StatusCreated)
+		w.(http.Flusher).Flush()
 		if n == 1 {
 			f.emit(pacs{Type: "pacs.002", EndToEndID: o.EndToEndID, Status: "ACSC"})
 		}
-		w.WriteHeader(http.StatusCreated)
 	})
 	mux.HandleFunc("GET /api/v1/out/{ispb}/stream/{cursor}", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -308,7 +323,7 @@ func newHarness(t *testing.T) *harness {
 		t.Fatal(err)
 	}
 	// Sem RESTART IDENTITY: o ce-id não se repete entre testes no mesmo stream.
-	if _, err := pool.Exec(t.Context(), "TRUNCATE returns, outbox, spi_cursor, payments"); err != nil {
+	if _, err := pool.Exec(t.Context(), "TRUNCATE spi_quarantine, returns, outbox, spi_cursor, payments"); err != nil {
 		t.Fatal(err)
 	}
 	h := &harness{t: t, pool: pool, ledger: &fakeLedger{}, risk: &fakeRisk{}, spi: &fakeSPI{sends: map[string]int{}}}
@@ -459,4 +474,88 @@ func (h *harness) commitsDuring(d time.Duration) int {
 		h.t.Fatal(err)
 	}
 	return h.count(q) - before
+}
+
+// statuses devolve os estados publicados em payment.updated, na ordem do outbox, e confere que
+// a versão sempre cresce.
+func (h *harness) statuses(id string) []string {
+	h.t.Helper()
+	rows, err := h.pool.Query(context.Background(), `SELECT payload->>'status', (payload->>'version')::bigint FROM outbox
+		WHERE subject = 'payment.updated' AND payload->>'payment_id' = $1 ORDER BY id`, id)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	var last int64
+	for rows.Next() {
+		var status string
+		var version int64
+		if err := rows.Scan(&status, &version); err != nil {
+			h.t.Fatal(err)
+		}
+		if version <= last {
+			h.t.Fatalf("versão %d depois de %d", version, last)
+		}
+		got, last = append(got, status), version
+	}
+	return got
+}
+
+// schema compila contract/events/<nome>/schema.yaml.
+func schema(t *testing.T, name string) *jsonschema.Schema {
+	t.Helper()
+	raw, err := os.ReadFile("contract/events/" + name + "/schema.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc any
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	c := jsonschema.NewCompiler()
+	if err := c.AddResource(name+".json", toJSON(t, doc)); err != nil {
+		t.Fatal(err)
+	}
+	s, err := c.Compile(name + ".json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// toJSON passa o valor pelo encoding/json: o validador quer números como os do JSON.
+func toJSON(t *testing.T, v any) any {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return doc
+}
+
+func validate(t *testing.T, name string, body []byte) {
+	t.Helper()
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := schema(t, name).Validate(doc); err != nil {
+		t.Fatalf("%s fora do contrato: %v", name, err)
+	}
+}
+
+func validateHeaders(t *testing.T, msg *nats.Msg) {
+	t.Helper()
+	headers := map[string]any{}
+	for k := range msg.Header {
+		headers[k] = msg.Header.Get(k)
+	}
+	if err := schema(t, "headers").Validate(toJSON(t, headers)); err != nil {
+		t.Fatalf("cabeçalhos fora do contrato: %v", err)
+	}
 }
