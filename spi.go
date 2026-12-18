@@ -85,28 +85,54 @@ func (c *spiClient) pull(ctx context.Context, path string) ([]pulled, string, er
 	return msgs, next, err
 }
 
-// readSPI lê as respostas do SPI até o serviço parar. Mensagens e cursor vão na mesma transação.
+// readSPI lê as respostas do SPI até o serviço parar. Lê só a réplica que segura o lock do ISPB; a
+// outra espera e assume quando a conexão da primeira fecha.
 func (a *app) readSPI(ctx context.Context) error {
-	cursor, err := a.q.Cursor(ctx, ispb)
-	if errors.Is(err, pgx.ErrNoRows) {
-		cursor, err = "/api/v1/out/"+ispb+"/stream/start", nil
+	for ctx.Err() == nil {
+		if err := a.leadSPI(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("leitura do SPI falhou", "err", err)
+		}
+		sleepCtx(ctx, spiRetryAfter)
+	}
+	return nil
+}
+
+// leadSPI espera o lock do ISPB numa conexão própria e lê enquanto ela vive.
+// pg_try_advisory_lock de sessão: cai sozinho quando a réplica ou a conexão morre e não depende de linha no spi_cursor.
+func (a *app) leadSPI(ctx context.Context) error {
+	conn, err := pgx.Connect(ctx, a.cfg.databaseURL)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	q := db.New(conn)
+	led, err := q.LeadSPI(ctx, ispb)
+	for err == nil && !led {
+		sleepCtx(ctx, spiRetryAfter)
+		led, err = q.LeadSPI(ctx, ispb)
 	}
 	if err != nil {
 		return err
 	}
-	for ctx.Err() == nil {
-		msgs, next, err := a.spi.pull(ctx, cursor)
-		if err == nil {
-			err = a.apply(ctx, msgs, next)
-		}
-		if err != nil {
-			slog.Warn("leitura do SPI falhou", "err", err)
-			sleepCtx(ctx, spiRetryAfter)
-			continue
+	return a.follow(ctx, conn)
+}
+
+// follow lê do cursor gravado em diante. Mensagens e cursor vão na mesma transação, na conexão do
+// lock: perdida a conexão, nada mais se grava e a leitura recomeça pelo lock.
+func (a *app) follow(ctx context.Context, conn *pgx.Conn) error {
+	cursor, err := db.New(conn).Cursor(ctx, ispb)
+	if errors.Is(err, pgx.ErrNoRows) {
+		cursor, err = "/api/v1/out/"+ispb+"/stream/start", nil
+	}
+	for err == nil {
+		var msgs []pulled
+		var next string
+		if msgs, next, err = a.spi.pull(ctx, cursor); err == nil {
+			err = a.apply(ctx, conn, msgs, next)
 		}
 		cursor = next
 	}
-	return nil
+	return err
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) {
@@ -117,11 +143,11 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 }
 
 // apply grava as mensagens lidas e o cursor numa transação e acorda as sagas afetadas.
-func (a *app) apply(ctx context.Context, msgs []pulled, next string) error {
+func (a *app) apply(ctx context.Context, conn *pgx.Conn, msgs []pulled, next string) error {
 	ctx, span := tracer.Start(ctx, "spi.read")
 	defer span.End()
 	var woken []string
-	err := pgx.BeginFunc(ctx, a.pool, func(tx pgx.Tx) error {
+	err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
 		q := db.New(tx)
 		woken = nil
 		for _, m := range msgs {

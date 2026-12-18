@@ -7,8 +7,10 @@ RETURNING *;
 -- name: PaymentByKey :one
 SELECT * FROM payments WHERE idempotency_key = $1;
 
--- name: Payment :one
-SELECT * FROM payments WHERE id = $1;
+-- Pega a linha para um passo da saga; a trava vale até o fim do passo. Linha travada é passo em
+-- curso na outra réplica: esta pula e olha de novo depois (duas réplicas, pagamentos.md).
+-- name: ClaimPayment :one
+SELECT * FROM payments WHERE id = $1 FOR UPDATE SKIP LOCKED;
 
 -- Trava a linha: uma devolução não se perde entre a leitura e a efetivação que a saga confirma.
 -- name: PaymentByEndToEndID :one
@@ -41,8 +43,9 @@ RETURNING id;
 -- name: InsertOutbox :exec
 INSERT INTO outbox (subject, payload, traceparent) VALUES ($1, $2, $3);
 
+-- Travadas até a marca: a outra réplica pula as linhas que esta publica.
 -- name: Unpublished :many
-SELECT * FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT 500;
+SELECT * FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED;
 
 -- name: MarkPublished :exec
 UPDATE outbox SET published_at = now() WHERE id = $1;
@@ -53,6 +56,10 @@ ON CONFLICT (return_id) DO NOTHING;
 
 -- name: TakeHeldReturns :many
 UPDATE returns SET published = true WHERE payment_id = $1 AND NOT published RETURNING *;
+
+-- Um leitor do SPI por ISPB entre as réplicas: lock de sessão, solto quando a conexão fecha.
+-- name: LeadSPI :one
+SELECT pg_try_advisory_lock(hashtextextended(sqlc.arg(ispb)::text, 0));
 
 -- name: Cursor :one
 SELECT next FROM spi_cursor WHERE ispb = $1;

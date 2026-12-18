@@ -199,6 +199,9 @@ type fakeSPI struct {
 	msgs   []pacs
 	pulls  []string
 	onSend func(e2e string, n int) int
+	// Leituras em curso agora e no máximo, e quantas vezes cada mensagem saiu numa leitura.
+	reading, maxReading int
+	delivered           map[int]int
 }
 
 func (f *fakeSPI) pulled(cursor string) bool {
@@ -237,7 +240,14 @@ func (f *fakeSPI) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/out/{ispb}/stream/{cursor}", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.pulls = append(f.pulls, r.PathValue("cursor"))
+		f.reading++
+		f.maxReading = max(f.maxReading, f.reading)
 		f.mu.Unlock()
+		defer func() {
+			f.mu.Lock()
+			f.reading--
+			f.mu.Unlock()
+		}()
 		from, _ := strconv.Atoi(strings.TrimPrefix(r.PathValue("cursor"), "c"))
 		for range 20 {
 			f.mu.Lock()
@@ -245,9 +255,12 @@ func (f *fakeSPI) routes() http.Handler {
 			f.mu.Unlock()
 			if len(batch) > 0 {
 				out := make([]map[string]any, len(batch))
+				f.mu.Lock()
 				for i, m := range batch {
 					out[i] = map[string]any{"resource_id": from + i, "message": m}
+					f.delivered[from+i]++
 				}
+				f.mu.Unlock()
 				w.Header().Set("PI-Pull-Next", fmt.Sprintf("/api/v1/out/%s/stream/c%d", r.PathValue("ispb"), from+len(batch)))
 				_ = json.NewEncoder(w).Encode(out)
 				return
@@ -326,7 +339,7 @@ func newHarness(t *testing.T) *harness {
 	if _, err := pool.Exec(t.Context(), "TRUNCATE spi_quarantine, returns, outbox, spi_cursor, payments"); err != nil {
 		t.Fatal(err)
 	}
-	h := &harness{t: t, pool: pool, ledger: &fakeLedger{}, risk: &fakeRisk{}, spi: &fakeSPI{sends: map[string]int{}}}
+	h := &harness{t: t, pool: pool, ledger: &fakeLedger{}, risk: &fakeRisk{}, spi: &fakeSPI{sends: map[string]int{}, delivered: map[int]int{}}}
 	spi := httptest.NewServer(h.spi.routes())
 	t.Cleanup(spi.Close)
 	h.cfg = config{

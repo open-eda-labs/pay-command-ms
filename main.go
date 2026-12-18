@@ -44,7 +44,8 @@ const (
 	writeTimeout      = 10 * time.Second       // nenhuma resposta da API espera saga: só banco local
 	idleTimeout       = 60 * time.Second       // sem ele, herda o ReadTimeout
 	shutdownTimeout   = 10 * time.Second       // cabe no terminationGracePeriodSeconds padrão do Kubernetes, 30 s
-	maxConns          = 16                     // saga, leitura do SPI, outbox e HTTP; uma réplica só
+	maxConns          = 6                      // HTTP, outbox e varredura; a leitura do SPI tem conexão própria
+	sagaConns         = 10                     // passos em curso: cada um segura a conexão com a linha travada; pool à parte para não tomar a do HTTP
 	riskTimeout       = 50 * time.Millisecond  // contrato do RiskService
 	ledgerTimeout     = 5 * time.Second        // por comando; estourou, o stream recomeça e o comando se repete
 	ledgerRetryAfter  = 500 * time.Millisecond // OUTCOME_RETRY ou sem resposta: repete com o mesmo command_id
@@ -127,6 +128,13 @@ func run(ctx context.Context, cfg config) error {
 		return ignoreCanceled(err)
 	}
 	defer pool.Close()
+	sagaCfg := pool.Config()
+	sagaCfg.MaxConns = sagaConns
+	saga, err := pgxpool.NewWithConfig(ctx, sagaCfg)
+	if err != nil {
+		return err
+	}
+	defer saga.Close()
 	nc, err := nats.Connect(cfg.natsURL)
 	if err != nil {
 		return err
@@ -153,6 +161,7 @@ func run(ctx context.Context, cfg config) error {
 	a := &app{
 		cfg:     cfg,
 		pool:    pool,
+		saga:    saga,
 		q:       db.New(pool),
 		js:      js,
 		risk:    riskv1.NewRiskServiceClient(riskConn),
@@ -195,6 +204,7 @@ func ignoreCanceled(err error) error {
 type app struct {
 	cfg    config
 	pool   *pgxpool.Pool
+	saga   *pgxpool.Pool // só os passos da saga
 	q      *db.Queries
 	js     jetstream.JetStream
 	risk   riskv1.RiskServiceClient

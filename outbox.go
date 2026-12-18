@@ -6,7 +6,10 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go"
+
+	"github.com/open-eda-labs/pay-command-ms/internal/db"
 )
 
 // publish manda ao NATS as linhas do outbox ainda sem marca, até o serviço parar. Seleciona por
@@ -22,31 +25,36 @@ func (a *app) publish(ctx context.Context) error {
 	return nil
 }
 
+// publishBatch publica e marca numa transação: as linhas ficam travadas até a marca e a outra réplica
+// as pula. Falha no meio desfaz as marcas do lote; o Nats-Msg-Id segura a repetição no stream.
 func (a *app) publishBatch(ctx context.Context) error {
-	rows, err := a.q.Unpublished(ctx)
-	if err != nil {
+	return pgx.BeginFunc(ctx, a.pool, func(tx pgx.Tx) error {
+		q := db.New(tx)
+		rows, err := q.Unpublished(ctx)
+		for _, r := range rows {
+			if err == nil {
+				err = a.publishRow(ctx, q, r)
+			}
+		}
+		return err
+	})
+}
+
+func (a *app) publishRow(ctx context.Context, q *db.Queries, r db.Outbox) error {
+	id := strconv.FormatInt(r.ID, 10)
+	msg := &nats.Msg{Subject: r.Subject, Data: r.Payload, Header: nats.Header{
+		"ce-id":       {id},
+		"ce-source":   {"pay-command-ms"},
+		"ce-type":     {r.Subject},
+		"ce-time":     {r.CreatedAt.UTC().Format(time.RFC3339Nano)},
+		"traceparent": {r.Traceparent},
+		// Deduplicação do JetStream: reenvio depois de queda entre publicar e marcar não duplica.
+		nats.MsgIdHdr: {"pay-command-ms:" + id},
+	}}
+	pctx, cancel := context.WithTimeout(ctx, publishTimeout)
+	defer cancel()
+	if _, err := a.js.PublishMsg(pctx, msg); err != nil {
 		return err
 	}
-	for _, r := range rows {
-		id := strconv.FormatInt(r.ID, 10)
-		msg := &nats.Msg{Subject: r.Subject, Data: r.Payload, Header: nats.Header{
-			"ce-id":       {id},
-			"ce-source":   {"pay-command-ms"},
-			"ce-type":     {r.Subject},
-			"ce-time":     {r.CreatedAt.UTC().Format(time.RFC3339Nano)},
-			"traceparent": {r.Traceparent},
-			// Deduplicação do JetStream: reenvio depois de queda entre publicar e marcar não duplica.
-			nats.MsgIdHdr: {"pay-command-ms:" + id},
-		}}
-		pctx, cancel := context.WithTimeout(ctx, publishTimeout)
-		_, err := a.js.PublishMsg(pctx, msg)
-		cancel()
-		if err == nil {
-			err = a.q.MarkPublished(ctx, r.ID)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	return q.MarkPublished(ctx, r.ID)
 }

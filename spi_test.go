@@ -99,11 +99,11 @@ func TestAcscBeforeSendAnswerSettlesOnce(t *testing.T) {
 	h := newHarness(t)
 	h.spi.setOnSend(func(e2e string, n int) int {
 		h.spi.emit(pacs{Type: "pacs.002", EndToEndID: e2e, Status: "ACSC"})
-		// O 201 só sai depois de a leitura gravar o ACSC.
-		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-			var spi *string
-			_ = h.pool.QueryRow(context.Background(), "SELECT spi_status FROM payments WHERE end_to_end_id = $1", e2e).Scan(&spi)
-			if spi != nil {
+		// O 201 só sai quando a leitura, com o ACSC na mão, espera a trava do passo de envio.
+		for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			var waiting int
+			_ = h.pool.QueryRow(context.Background(), "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'").Scan(&waiting)
+			if waiting > 0 {
 				break
 			}
 		}
@@ -115,7 +115,8 @@ func TestAcscBeforeSendAnswerSettlesOnce(t *testing.T) {
 	if n := h.ledger.count(id + ":settle"); n != 1 {
 		t.Fatalf("efetivações: %d", n)
 	}
-	if got := h.statuses(id); !slices.Equal(got, []string{"RECEIVED", "RESERVED", "SETTLED"}) {
+	// A leitura aplica o ACSC depois do passo de envio: SENT antes de SETTLED, nunca UNKNOWN.
+	if got := h.statuses(id); !slices.Equal(got, []string{"RECEIVED", "RESERVED", "SENT", "SETTLED"}) {
 		t.Fatalf("eventos: %v", got)
 	}
 }

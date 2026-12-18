@@ -65,6 +65,35 @@ func (q *Queries) Advance(ctx context.Context, arg AdvanceParams) (Payment, erro
 	return i, err
 }
 
+const claimPayment = `-- name: ClaimPayment :one
+SELECT id, idempotency_key, request_hash, account_id, amount_cents, end_to_end_id, status, step, version, risk_degraded, spi_status, first_sent_at, due_at, created_at, updated_at FROM payments WHERE id = $1 FOR UPDATE SKIP LOCKED
+`
+
+// Pega a linha para um passo da saga; a trava vale até o fim do passo. Linha travada é passo em
+// curso na outra réplica: esta pula e olha de novo depois (duas réplicas, pagamentos.md).
+func (q *Queries) ClaimPayment(ctx context.Context, id string) (Payment, error) {
+	row := q.db.QueryRow(ctx, claimPayment, id)
+	var i Payment
+	err := row.Scan(
+		&i.ID,
+		&i.IdempotencyKey,
+		&i.RequestHash,
+		&i.AccountID,
+		&i.AmountCents,
+		&i.EndToEndID,
+		&i.Status,
+		&i.Step,
+		&i.Version,
+		&i.RiskDegraded,
+		&i.SpiStatus,
+		&i.FirstSentAt,
+		&i.DueAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const cursor = `-- name: Cursor :one
 SELECT next FROM spi_cursor WHERE ispb = $1
 `
@@ -151,6 +180,18 @@ func (q *Queries) InsertReturn(ctx context.Context, arg InsertReturnParams) erro
 	return err
 }
 
+const leadSPI = `-- name: LeadSPI :one
+SELECT pg_try_advisory_lock(hashtextextended($1::text, 0))
+`
+
+// Um leitor do SPI por ISPB entre as réplicas: lock de sessão, solto quando a conexão fecha.
+func (q *Queries) LeadSPI(ctx context.Context, ispb string) (bool, error) {
+	row := q.db.QueryRow(ctx, leadSPI, ispb)
+	var pg_try_advisory_lock bool
+	err := row.Scan(&pg_try_advisory_lock)
+	return pg_try_advisory_lock, err
+}
+
 const markPublished = `-- name: MarkPublished :exec
 UPDATE outbox SET published_at = now() WHERE id = $1
 `
@@ -182,33 +223,6 @@ func (q *Queries) OpenPayments(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	return items, nil
-}
-
-const payment = `-- name: Payment :one
-SELECT id, idempotency_key, request_hash, account_id, amount_cents, end_to_end_id, status, step, version, risk_degraded, spi_status, first_sent_at, due_at, created_at, updated_at FROM payments WHERE id = $1
-`
-
-func (q *Queries) Payment(ctx context.Context, id string) (Payment, error) {
-	row := q.db.QueryRow(ctx, payment, id)
-	var i Payment
-	err := row.Scan(
-		&i.ID,
-		&i.IdempotencyKey,
-		&i.RequestHash,
-		&i.AccountID,
-		&i.AmountCents,
-		&i.EndToEndID,
-		&i.Status,
-		&i.Step,
-		&i.Version,
-		&i.RiskDegraded,
-		&i.SpiStatus,
-		&i.FirstSentAt,
-		&i.DueAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
 }
 
 const paymentByEndToEndID = `-- name: PaymentByEndToEndID :one
@@ -346,9 +360,10 @@ func (q *Queries) TakeHeldReturns(ctx context.Context, paymentID string) ([]Retu
 }
 
 const unpublished = `-- name: Unpublished :many
-SELECT id, subject, payload, traceparent, created_at, published_at FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT 500
+SELECT id, subject, payload, traceparent, created_at, published_at FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED
 `
 
+// Travadas até a marca: a outra réplica pula as linhas que esta publica.
 func (q *Queries) Unpublished(ctx context.Context) ([]Outbox, error) {
 	rows, err := q.db.Query(ctx, unpublished)
 	if err != nil {
