@@ -42,8 +42,6 @@ var (
 // papel e o esquema do serviço como no db/roles.sql; o NATS, o stream do contrato.
 func TestMain(m *testing.M) {
 	ctx := context.Background()
-	// Log do serviço só onde o teste o lê (captureLogs): um laço sem espera não enche a memória do go test.
-	slog.SetDefault(slog.New(slog.DiscardHandler))
 	var cleanup []func()
 	if databaseURL == "" {
 		c, err := postgres.Run(ctx, "postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328", // a mesma do compose.yaml do pay-platform
@@ -70,6 +68,8 @@ func TestMain(m *testing.M) {
 		must(err)
 	}
 	must(createStream(ctx))
+	// Depois da subida dos contêineres, que avisa pelo log.Fatal. Log do serviço só onde o teste o lê (captureLogs): um laço sem espera não enche a memória do go test.
+	slog.SetDefault(slog.New(slog.DiscardHandler))
 	code := m.Run()
 	for _, f := range cleanup {
 		f()

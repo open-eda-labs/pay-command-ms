@@ -147,3 +147,22 @@ func TestScanSurvivesDatabaseError(t *testing.T) {
 	id := h.insertPayment("k-1", newEndToEndID(time.Now()), "RECEIVED", "risk")
 	h.waitStatus(id, "SETTLED")
 }
+
+func TestSpiReadWarnsOnFailureNotOnShutdown(t *testing.T) {
+	h := newHarness(t)
+	logs := captureLogs(t)
+	h.start()
+	h.eventually("leitura em long-poll", func() bool { return h.spi.pulled("start") })
+	h.stop() // desliga no meio do long-poll: o contexto cancelado não é falha
+	if got := alerts(logs, "leitura do SPI falhou"); len(got) > 0 {
+		t.Fatalf("aviso no desligamento: %v", got)
+	}
+	h.cfg.spiURL = "http://" + freeAddr(t) // ninguém escuta: a leitura falha e avisa
+	h.start()
+	h.eventually("aviso da leitura", func() bool { return len(alerts(logs, "leitura do SPI falhou")) > 0 })
+	for _, line := range alerts(logs, "leitura do SPI falhou") {
+		if !strings.Contains(line, "connection refused") {
+			t.Fatalf("aviso sem a falha: %s", line)
+		}
+	}
+}
