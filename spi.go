@@ -36,25 +36,29 @@ type pacs struct {
 	AmountCents int64  `json:"amount_cents,omitempty"`
 }
 
-// send manda a ordem (pacs.008) e devolve o código HTTP. Erro (código 0) é prazo ou rede.
-func (c *spiClient) send(ctx context.Context, e2e string, amount int64) (int, error) {
-	body, err := json.Marshal(map[string]any{"end_to_end_id": e2e, "amount_cents": amount})
-	if err != nil {
-		return 0, err
-	}
+// send manda a ordem (pacs.008). refused: o SPI respondeu 400 ou 409 e não gravou a ordem.
+// Outro erro é resultado desconhecido: 5xx, prazo ou rede.
+func (c *spiClient) send(ctx context.Context, e2e string, amount int64) (refused bool, err error) {
+	body, _ := json.Marshal(map[string]any{"end_to_end_id": e2e, "amount_cents": amount}) // string e int64: não falha
 	ctx, cancel := context.WithTimeout(ctx, spiSendTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/api/v1/in/"+ispb+"/msgs", bytes.NewReader(body))
 	if err != nil {
-		return 0, err
+		return false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return 0, err
+		return false, err
 	}
 	_ = resp.Body.Close()
-	return resp.StatusCode, nil
+	switch resp.StatusCode {
+	case http.StatusCreated:
+		return false, nil
+	case http.StatusBadRequest, http.StatusConflict:
+		return true, fmt.Errorf("SPI recusou a ordem: %d", resp.StatusCode)
+	}
+	return false, fmt.Errorf("SPI respondeu %d", resp.StatusCode)
 }
 
 // pull lê um lote no caminho do cursor e devolve as mensagens e o próximo cursor (PI-Pull-Next).

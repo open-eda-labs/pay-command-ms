@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/open-eda-labs/pay-command-ms/internal/db"
+	ledgerv1 "github.com/open-eda-labs/pay-command-ms/internal/gen/ledger/v1"
 )
 
 // alerts devolve as linhas de log com a mensagem dada.
@@ -171,6 +172,7 @@ func TestResendStopsWhenEndToEndIdLeavesWindow(t *testing.T) {
 
 func TestMalformedMessageIsQuarantined(t *testing.T) {
 	h := newHarness(t)
+	logs := captureLogs(t)
 	h.spi.setOnSend(func(string, int) int { return http.StatusCreated })
 	h.start()
 	id := h.pay("k-1", 1500)
@@ -181,15 +183,64 @@ func TestMalformedMessageIsQuarantined(t *testing.T) {
 		{Type: "pacs.004", EndToEndID: r.e2e, ReturnID: "", AmountCents: 10},
 		{Type: "pacs.999", EndToEndID: r.e2e},
 		{Type: "pacs.002", EndToEndID: r.e2e, Status: "ACSC"},
+		{Type: "pacs.004", EndToEndID: r.e2e, ReturnID: "D2", AmountCents: 1}, // limite: 1 centavo vale
 	} {
 		h.spi.emit(m)
 	}
 	h.waitStatus(id, "SETTLED")
+	h.eventually("devolução de 1 centavo publicada", func() bool {
+		return h.count("SELECT count(*) FROM outbox WHERE subject = 'return.received' AND payload->>'return_id' = 'D2'") == 1
+	})
 	if n := h.count("SELECT count(*) FROM spi_quarantine"); n != 4 {
 		t.Fatalf("quarentena: %d", n)
 	}
-	if n := h.count("SELECT count(*) FROM returns"); n != 0 {
+	if n := h.count("SELECT count(*) FROM returns"); n != 1 {
 		t.Fatalf("devoluções gravadas: %d", n)
+	}
+	a := alerts(logs, "alerta: mensagem do SPI em quarentena")
+	for _, line := range a {
+		if !strings.Contains(line, "alert=true") {
+			t.Fatalf("alerta sem alert=true: %s", line)
+		}
+	}
+	if len(a) != 4 {
+		t.Fatalf("alertas: %q", a)
+	}
+}
+
+func TestSendWithBadURLIsUnknownNotRefused(t *testing.T) {
+	c := &spiClient{base: "http://\x7f", http: http.DefaultClient}
+	if refused, err := c.send(t.Context(), "E1", 1); refused || err == nil {
+		t.Fatalf("recusado %v, erro %v", refused, err)
+	}
+}
+
+func TestSendNetworkErrorIsUnknownNotRefused(t *testing.T) {
+	h := newHarness(t)
+	h.spi.setOnSend(func(string, int) int { return 0 }) // derruba a conexão
+	c := &spiClient{base: h.cfg.spiURL, http: http.DefaultClient}
+	if refused, err := c.send(t.Context(), newEndToEndID(time.Now()), 1); refused || err == nil {
+		t.Fatalf("recusado %v, erro %v", refused, err)
+	}
+}
+
+func TestSettleRefusedStallsAndAlerts(t *testing.T) {
+	h := newHarness(t)
+	logs := captureLogs(t)
+	h.ledger.set(func(req *ledgerv1.ExecuteRequest) ledgerv1.Outcome {
+		if req.GetSettle() != nil {
+			return ledgerv1.Outcome_OUTCOME_CONFLICT
+		}
+		return ledgerv1.Outcome_OUTCOME_APPLIED
+	})
+	h.start()
+	id := h.pay("k-1", 1500)
+	h.eventually("saga parada", func() bool { return h.row(id).step == "stalled" })
+	if r := h.row(id); r.status != "SENT" {
+		t.Fatalf("estado %s: parada não mexe no dinheiro", r.status)
+	}
+	if a := alerts(logs, "ledger recusou settle"); len(a) != 1 || !strings.Contains(a[0], "alert=true") {
+		t.Fatalf("alertas: %q", a)
 	}
 }
 

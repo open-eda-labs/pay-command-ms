@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"net/http"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -185,13 +184,13 @@ func (a *app) finish(ctx context.Context, p db.Payment, name, status string, req
 // send manda a ordem ao SPI. 400 e 409: o SPI não gravou, libera a reserva. Outro código ou erro:
 // resultado desconhecido, UNKNOWN e reenvio da mesma ordem.
 func (a *app) send(ctx context.Context, p db.Payment) error {
-	code, err := a.spi.send(ctx, p.EndToEndID, p.AmountCents)
-	if code == http.StatusBadRequest || code == http.StatusConflict {
-		slog.Warn("SPI recusou a ordem sem gravar; reserva liberada", "payment_id", p.ID, "code", code)
+	refused, err := a.spi.send(ctx, p.EndToEndID, p.AmountCents)
+	if refused {
+		slog.Warn("SPI recusou a ordem sem gravar; reserva liberada", "payment_id", p.ID, "err", err)
 		return a.advance(ctx, p, next{step: "release", status: p.Status})
 	}
 	status := "UNKNOWN" // o evento payment.updated com UNKNOWN é o sinal do envio sem confirmação
-	if err == nil && code == http.StatusCreated && p.Status == "RESERVED" {
+	if err == nil && p.Status == "RESERVED" {
 		status = "SENT"
 	}
 	return a.advance(ctx, p, next{step: "await", status: status, due: time.Now().Add(a.cfg.resendAfter), sent: true})
