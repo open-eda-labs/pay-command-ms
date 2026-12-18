@@ -17,7 +17,7 @@ Especificação: [pagamentos.md](https://github.com/open-eda-labs/pay-platform/b
 
 ## Saga
 
-Cada passo é gravado na linha (`step`) antes de executar; o reinício refaz a fila pelas linhas não finais. Uma réplica só. `updated_at` guarda a hora da última mudança de `status` ou `step`; num pagamento `SETTLED`, é a hora da liquidação (o recon lê daqui).
+Cada passo é gravado na linha (`step`) antes de executar. Roda com duas réplicas no mesmo banco (decisão do Rafa, 2026-12-16): cada passo pega a linha com `SELECT ... FOR UPDATE SKIP LOCKED` e a mantém travada até gravar o passo seguinte, na mesma transação. A outra réplica pula a linha travada e olha de novo em 100 ms; nunca executa o mesmo passo junto. A cada prazo de reenvio (10 s), cada réplica varre as linhas não finais: no início pega as do reinício, depois as que a outra réplica largou ao parar. `updated_at` guarda a hora da última mudança de `status` ou `step`; num pagamento `SETTLED`, é a hora da liquidação (o recon lê daqui).
 
 | Passo | Chamada | Resultado |
 |---|---|---|
@@ -29,9 +29,9 @@ Cada passo é gravado na linha (`step`) antes de executar; o reinício refaz a f
 | `release` | `<id>:release` | Depois do `RJCT`. Repete até `APPLIED`: `REJECTED`. |
 
 - **Ledger:** um stream bidirecional com janela fixa de 32 comandos em voo. A vaga volta em toda resposta, inclusive erro, e quando o stream cai. Comando sem resposta em 5 s derruba o stream, que reabre na próxima chamada.
-- **SPI:** leitura com long-poll e cursor (`PI-Pull-Next`), cursor e mensagens gravados na mesma transação. Resposta repetida não muda nada; resposta diferente da primeira gera alerta no log (`alert=true`). Mensagem inválida (`pacs.002` fora de `ACSC`/`RJCT`, `pacs.004` sem `return_id` ou com valor não positivo, tipo desconhecido) vai para `spi_quarantine` na transação do cursor, com alerta, e não para a leitura.
-- **Devolução (`pacs.004`):** guardada uma vez por `return_id`. Publicada em `return.received` quando o pagamento está `SETTLED`; antes disso, espera a efetivação. A leitura trava a linha do pagamento (`FOR UPDATE`): a devolução não se perde no meio da efetivação. Devolução de pagamento `REJECTED` ou parado gera alerta.
-- **Outbox:** publica no stream `PAY` o que está sem marca, nunca por `id > último`. `ce-id` é o id da linha; `Nats-Msg-Id` evita duplicata depois de queda entre publicar e marcar.
+- **SPI:** um leitor só por ISPB entre as réplicas, porque o cursor do SPI confirma tudo o que saiu antes dele, inclusive o lote entregue a outro leitor. Quem lê segura `pg_try_advisory_lock` de sessão numa conexão própria; a outra réplica tenta de novo a cada 1 s e assume quando essa conexão fecha. Leitura com long-poll e cursor (`PI-Pull-Next`), cursor e mensagens gravados na mesma transação, nessa conexão: perdido o lock, nada mais se grava. Resposta repetida não muda nada; resposta diferente da primeira gera alerta no log (`alert=true`). Mensagem inválida (`pacs.002` fora de `ACSC`/`RJCT`, `pacs.004` sem `return_id` ou com valor não positivo, tipo desconhecido) vai para `spi_quarantine` na transação do cursor, com alerta, e não para a leitura.
+- **Devolução (`pacs.004`):** guardada uma vez por `return_id`. Publicada em `return.received` quando o pagamento está `SETTLED`; antes disso, espera a efetivação. A leitura trava a linha do pagamento (`FOR UPDATE`): a devolução não se perde no meio da efetivação. Com um passo da saga em curso na linha, a leitura espera ele terminar. Devolução de pagamento `REJECTED` ou parado gera alerta.
+- **Outbox:** publica no stream `PAY` o que está sem marca, nunca por `id > último`. O lote é pego com `FOR UPDATE SKIP LOCKED` e marcado na mesma transação: a outra réplica publica outras linhas. Entre réplicas, a ordem de publicação pode trocar; o consumidor descarta `version` menor ou igual à que tem. `ce-id` é o id da linha; `Nats-Msg-Id` evita duplicata depois de queda entre publicar e marcar.
 - **`EndToEndId`:** `E` + ISPB sintético `LAB00001` + data e hora UTC + 11 caracteres aleatórios, no pattern do contrato.
 
 ## Rodar
@@ -43,7 +43,7 @@ Cada passo é gravado na linha (`step`) antes de executar; o reinício refaz a f
 | `RISK_ADDR`, `LEDGER_ADDR` | `host:porta` do `pay-risk-ms` e do `pay-ledger-ms` |
 | `SPI_URL` | URL base do `pay-spi-sim` |
 
-Escuta em `:8080`. Ao subir, aplica as migrações (goose, embutidas no binário); com o banco fora do ar, não abre a porta e tenta de novo a cada segundo.
+Escuta em `:8080`. Conexões por réplica: 10 para os passos da saga (pool à parte, para não tirar a do HTTP), 6 para HTTP, outbox e varredura, e 1 da leitura do SPI. Ao subir, aplica as migrações (goose, embutidas no binário); com o banco fora do ar, não abre a porta e tenta de novo a cada segundo.
 
 ```bash
 go test -race ./...   # sem DATABASE_URL e NATS_URL, sobe postgres:18.7 e nats:2.11.17-alpine com Testcontainers
