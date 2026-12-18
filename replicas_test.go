@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -123,4 +124,26 @@ func TestStoppedReplicaWorkIsTakenOver(t *testing.T) {
 	h.stop()
 	h.ledger.set(nil)
 	b.waitStatus(id, "SETTLED")
+}
+
+func TestScanSurvivesDatabaseError(t *testing.T) {
+	h := newHarness(t)
+	logs := captureLogs(t)
+	h.start()
+	// Sem a tabela, a varredura falha, avisa e continua.
+	if _, err := h.pool.Exec(t.Context(), "ALTER TABLE payments RENAME TO payments_fora"); err != nil {
+		t.Fatal(err)
+	}
+	h.eventually("aviso da varredura", func() bool { return len(alerts(logs, "varredura das sagas abertas falhou")) > 0 })
+	for _, line := range alerts(logs, "varredura das sagas abertas falhou") {
+		if !strings.Contains(line, "42P01") { // tabela inexistente: só a falha avisa
+			t.Fatalf("aviso sem a falha: %s", line)
+		}
+	}
+	if _, err := h.pool.Exec(t.Context(), "ALTER TABLE payments_fora RENAME TO payments"); err != nil {
+		t.Fatal(err)
+	}
+	// Gravado sem POST: só a varredura o encontra.
+	id := h.insertPayment("k-1", newEndToEndID(time.Now()), "RECEIVED", "risk")
+	h.waitStatus(id, "SETTLED")
 }
