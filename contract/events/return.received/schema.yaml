@@ -1,0 +1,20 @@
+$schema: https://json-schema.org/draft/2020-12/schema
+title: return.received
+description: Publicado pelo pay-command-ms ao receber o pacs.004. O pay-ledger-ms credita a conta, uma vez por return_id.
+type: object
+additionalProperties: false
+required: [return_id, payment_id, account_id, amount_cents]
+properties:
+  return_id: {$ref: "#/$defs/id"}
+  payment_id: {$ref: "#/$defs/id"}
+  account_id: {$ref: "#/$defs/id"}
+  amount_cents: {$ref: "#/$defs/cents"}
+$defs:
+  cents:
+    description: Dinheiro é inteiro em centavos, maior que zero, dentro do int64.
+    type: integer
+    minimum: 1
+    maximum: 9223372036854775807
+  id:
+    type: string
+    pattern: "^[A-Za-z0-9._:-]{1,64}$"

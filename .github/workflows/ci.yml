@@ -1,0 +1,17 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    uses: open-eda-labs/.github/.github/workflows/lint.yml@main
+  contract:
+    uses: open-eda-labs/.github/.github/workflows/contract.yml@main
+  go:
+    uses: open-eda-labs/.github/.github/workflows/go.yml@main

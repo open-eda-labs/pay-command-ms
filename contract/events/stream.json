@@ -1,0 +1,5 @@
+{
+  "name": "PAY",
+  "subjects": ["payment.updated", "ledger.changed", "return.received", "return.unapplied"],
+  "num_replicas": 1
+}

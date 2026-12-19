@@ -1,0 +1,29 @@
+$schema: https://json-schema.org/draft/2020-12/schema
+title: Cabeçalhos NATS de todo evento
+description: >-
+  Só os nomes do CloudEvents, sem conformidade completa (não há ce-specversion).
+  Repetição se detecta pelo par ce-source e ce-id. ce-id é o id da linha do outbox e é
+  o mesmo em todo reenvio, inclusive na reconstrução. ce-type é o assunto no NATS.
+type: object
+required: [ce-id, ce-source, ce-type, ce-time, traceparent]
+properties:
+  ce-id: {$ref: "#/$defs/id"}
+  ce-source:
+    description: Nome do serviço que publicou, como pay-command-ms.
+    type: string
+    minLength: 1
+  ce-type:
+    enum: [payment.updated, ledger.changed, return.received, return.unapplied]
+  ce-time: {$ref: "#/$defs/timestamp"}
+  traceparent:
+    description: W3C Trace Context.
+    type: string
+    pattern: "^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$"
+$defs:
+  id:
+    type: string
+    pattern: "^[A-Za-z0-9._:-]{1,64}$"
+  timestamp:
+    description: RFC 3339 em UTC, terminado em Z. Pattern e não format, que no 2020-12 é só anotação e passaria calado.
+    type: string
+    pattern: "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?Z$"

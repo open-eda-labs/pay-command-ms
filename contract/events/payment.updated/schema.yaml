@@ -1,0 +1,35 @@
+$schema: https://json-schema.org/draft/2020-12/schema
+title: payment.updated
+description: Publicado pelo pay-command-ms a cada mudança de estado do pagamento.
+type: object
+additionalProperties: false
+required: [payment_id, account_id, version, status, amount_cents, end_to_end_id]
+properties:
+  payment_id: {$ref: "#/$defs/id"}
+  account_id: {$ref: "#/$defs/id"}
+  version: {$ref: "#/$defs/version"}
+  status:
+    enum: [RECEIVED, RESERVED, SENT, UNKNOWN, SETTLED, REJECTED]
+  amount_cents: {$ref: "#/$defs/cents"}
+  end_to_end_id: {$ref: "#/$defs/end_to_end_id"}
+$defs:
+  cents:
+    description: Dinheiro é inteiro em centavos, maior que zero, dentro do int64.
+    type: integer
+    minimum: 1
+    maximum: 9223372036854775807
+  end_to_end_id:
+    description: >-
+      ExxxxxxxxyyyyMMddHHmmkkkkkkkkkkk. xxxxxxxx é o ISPB ou o início do CNPJ de quem gerou,
+      com letras maiúsculas; yyyyMMddHHmm em UTC; kkkkkkkkkkk único no minuto. Pattern igual ao
+      EndToEndIdType do pacs.008.spi.1.16.xsd, pacote spi.5.13.2 do Bacen.
+    type: string
+    pattern: "^E[0-9A-Z]{8}[0-9]{4}[0-1][0-9][0-3][0-9][0-2][0-9][0-5][0-9][a-zA-Z0-9]{11}$"
+  id:
+    type: string
+    pattern: "^[A-Za-z0-9._:-]{1,64}$"
+  version:
+    description: Cresce 1 a cada mudança do agregado. Quem lê descarta versão menor ou igual à que já tem.
+    type: integer
+    minimum: 1
+    maximum: 9223372036854775807

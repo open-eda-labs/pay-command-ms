@@ -1,0 +1,16 @@
+version: v2
+# Gera internal/gen a partir da cópia do contrato: go generate ./... (diretivas em main.go).
+managed:
+  enabled: true
+  override:
+    - file_option: go_package_prefix
+      value: github.com/open-eda-labs/pay-command-ms/internal/gen
+inputs:
+  - directory: contract/proto
+plugins:
+  - local: [go, run, google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11]
+    out: internal/gen
+    opt: paths=source_relative
+  - local: [go, run, google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.1]
+    out: internal/gen
+    opt: paths=source_relative
