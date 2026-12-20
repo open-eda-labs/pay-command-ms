@@ -292,7 +292,9 @@ func TestStartWaitsForDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := u.Host
-	u.Host = freeAddr(t)
+	// As duas portas estão soltas até o serviço subir: o banco falso nunca pode ficar com a do serviço.
+	for u.Host = freeAddr(t); u.Host == h.cfg.addr; u.Host = freeAddr(t) {
+	}
 	h.cfg.databaseURL = u.String()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
