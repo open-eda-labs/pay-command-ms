@@ -344,12 +344,15 @@ func newHarness(t *testing.T) *harness {
 	h := &harness{t: t, pool: pool, ledger: &fakeLedger{}, risk: &fakeRisk{}, spi: &fakeSPI{sends: map[string]int{}, delivered: map[int]int{}}}
 	spi := httptest.NewServer(h.spi.routes())
 	t.Cleanup(spi.Close)
+	riskAddr := serveGRPC(t, func(s *grpc.Server) { riskv1.RegisterRiskServiceServer(s, h.risk) })
+	ledgerAddr := serveGRPC(t, func(s *grpc.Server) { ledgerv1.RegisterLedgerServiceServer(s, h.ledger) })
 	h.cfg = config{
+		// Depois dos falsos: um Listen(":0") deles podia pegar a porta que freeAddr acabou de soltar.
 		addr:        freeAddr(t),
 		databaseURL: databaseURL,
 		natsURL:     natsURL,
-		riskAddr:    serveGRPC(t, func(s *grpc.Server) { riskv1.RegisterRiskServiceServer(s, h.risk) }),
-		ledgerAddr:  serveGRPC(t, func(s *grpc.Server) { ledgerv1.RegisterLedgerServiceServer(s, h.ledger) }),
+		riskAddr:    riskAddr,
+		ledgerAddr:  ledgerAddr,
 		spiURL:      spi.URL,
 		resendAfter: 300 * time.Millisecond,
 		giveUpAfter: time.Hour,
